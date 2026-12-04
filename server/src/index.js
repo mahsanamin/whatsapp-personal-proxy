@@ -11,7 +11,8 @@ import { SqliteSessionStore } from './db/sessionStore.js'
 import { DEFAULT_SESSION_MS } from './util/remember.js'
 import { repairMessageTimestamps, repairUnknownMessages } from './db/repair.js'
 import { requireSession } from './middleware/session.js'
-import { createWAClient } from './wa/client.js'
+import { createWAClient, startConnectionSupervisor } from './wa/client.js'
+import { connectionHealth } from './util/connectionSupervisor.js'
 import { sendMessage } from './wa/send.js'
 
 // Route imports
@@ -60,6 +61,8 @@ repairUnknownMessages()
 // Event bus for WA events → WS broadcast
 const eventBus = new EventEmitter()
 eventBus.waStatus = 'close'
+eventBus.waStatusSince = Date.now()
+eventBus.waDownSince = Date.now()
 eventBus.lastQr = null
 fastify.decorate('eventBus', eventBus)
 fastify.decorate('requireSession', requireSession)
@@ -96,10 +99,18 @@ await fastify.register(rateLimit, {
   keyGenerator: (request) => request.ip,
 })
 
-// Health check
+// Health check. `ok` stays true while WhatsApp is down, so nginx and the
+// container healthcheck do not flap; the supervisor in wa/client.js handles a
+// connection that stays down.
 fastify.get('/health', async () => ({
   ok: true,
   wa: eventBus.waStatus,
+  ...connectionHealth({
+    status: eventBus.waStatus,
+    statusSince: eventBus.waStatusSince,
+    downSince: eventBus.waDownSince,
+    now: Date.now(),
+  }),
   uptime: Math.floor(process.uptime()),
 }))
 
@@ -240,5 +251,6 @@ try {
 
 // Start WhatsApp client
 createWAClient(config.waSessionPath, eventBus).catch(err => {
-  fastify.log.error('Failed to start WhatsApp client:', err.message)
+  fastify.log.error({ err: err.message }, 'Failed to start WhatsApp client; the supervisor will retry')
 })
+startConnectionSupervisor(config.waSessionPath, eventBus)

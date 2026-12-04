@@ -85,6 +85,56 @@ seconds, so the status endpoint nulls anything older than 25 to avoid showing a 
 On a successful connection the server syncs every participating group into
 `channel_meta`, so groups are searchable by name straight away.
 
+### Staying connected
+
+When the socket closes, `wa/client.js` logs the close code, its name, the error message
+and the attempt token at warn level. It then looks the code up in `DISCONNECT_ACTIONS`
+(`util/reconnectPolicy.js`). Only one code removes the stored credentials, because they
+cannot be recreated without the phone:
+
+| Code | Baileys name | What happens |
+|---|---|---|
+| 401 | `loggedOut` | The phone removed this device. The session is cleared and the console shows a QR code. No retry. |
+| 403 | `forbidden` | Credentials kept. Slow retry. |
+| 440 | `connectionReplaced` | Credentials kept. Slow retry. This usually means a second client is using the same credentials, and a fast retry makes the two knock each other off in a loop. |
+| 411 | `multideviceMismatch` | Credentials kept. Slow retry. Baileys suggests linking again, which only the owner can decide to do. |
+| 500 | `badSession` | Credentials kept. Normal retry. Baileys suggests deleting the session, which is again the owner's call. |
+| 408 | `timedOut` / `connectionLost` | Normal retry. |
+| 428 | `connectionClosed` | Normal retry. |
+| 503 | `unavailableService` | Normal retry. |
+| 515 | `restartRequired` | Normal retry. This always happens right after pairing. |
+| other | (unknown, or no code) | Normal retry. |
+
+A normal retry waits 1 second, doubling up to 60 seconds. A slow retry waits 5 minutes,
+doubling up to 30 minutes. The codes are Baileys 6.7.24's `DisconnectReason`, so check
+the table again whenever Baileys is upgraded.
+
+Retries go through the connection gate (`util/connectionGate.js`), so a socket that has
+been replaced cannot schedule one. Each retry is logged when it is scheduled, and when it
+is skipped because its attempt is stale.
+
+That chain has failed silently before. On 2026-12-01 a run of 503 errors ended with no
+retry at all, and the proxy stayed disconnected for 3.5 days until a container restart
+reconnected it at once. So a supervisor (`util/connectionSupervisor.js`) also runs every
+minute. It does not depend on the gate, or on how the socket died:
+
+- When a linked account has been without an open connection for 5 minutes and nothing is
+  in flight (no retry pending and no attempt started in the last 2 minutes), it starts a
+  fresh connection.
+- After 20 minutes it logs at fatal level and exits the process. `restart: unless-stopped`
+  then restarts the container, the same fix that worked by hand.
+- It never acts while the account is unlinked or showing a QR code, and its clock starts
+  only once the account is linked. So a phone that has just been paired gets the full
+  20 minutes to finish connecting.
+
+A slow retry can wait longer than 20 minutes, so a 403 that does not clear up leads to a
+container restart about every 20 minutes. That is one connection attempt every 20
+minutes, which is reasonable.
+
+`/api/health` reports `wa_since` (when the current status began) and `wa_down_seconds`
+(how long since the connection was last open, 0 while open). `ok` stays true while
+WhatsApp is down, so nginx and the container healthcheck do not flap.
+
 ## LID / PN duality
 
 This is the one WhatsApp quirk worth understanding before reading the code.

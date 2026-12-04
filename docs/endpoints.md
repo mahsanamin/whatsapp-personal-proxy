@@ -43,7 +43,7 @@ Common codes: `BAD_INPUT`, `UNAUTHORIZED`, `INVALID_TOKEN`, `MISSING_SCOPE`, `NO
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/health` | none | `{ ok, wa, uptime }` |
+| `GET` | `/api/health` | none | `{ ok, wa, wa_since, wa_down_seconds, uptime }` |
 | `GET` | `/api/auth/test` | any credential | Identity, scopes, WhatsApp link state. `wpp connect` calls this |
 
 `/api/auth/test` also returns `personal_numbers` when the caller holds `personal:send`.

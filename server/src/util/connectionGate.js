@@ -30,6 +30,11 @@ export function createConnectionGate({ setTimer = setTimeout, clearTimer = clear
       return token === generation
     },
 
+    /** Is a retry waiting to fire? */
+    hasPending() {
+      return timer !== null
+    },
+
     /**
      * Schedule `fn` after `delayMs`, only if `token` is still current. At most
      * one retry is pending at a time. Returns whether it was scheduled.
