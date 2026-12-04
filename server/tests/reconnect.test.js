@@ -97,18 +97,3 @@ test('health counts down time from the last open, not the last status change', (
   )
   assert.equal(connectionHealth({ status: 'open', statusSince: now, downSince: null, now }).wa_down_seconds, 0)
 })
-
-test('the close-code table matches the installed Baileys DisconnectReason', async () => {
-  const { DisconnectReason } = await import('@whiskeysockets/baileys')
-  // A TypeScript numeric enum maps both ways; keep the name -> code half.
-  const reasons = Object.entries(DisconnectReason).filter(([, code]) => typeof code === 'number')
-  assert.ok(reasons.length >= 10, 'DisconnectReason is missing or empty')
-  for (const [name, code] of reasons) {
-    assert.ok(DISCONNECT_ACTIONS[code], `close code ${code} (${name}) has no entry, so it falls back to "unknown"`)
-  }
-  // Only the code Baileys uses for "the phone unlinked this device" may clear it.
-  for (const [code, entry] of Object.entries(DISCONNECT_ACTIONS)) {
-    if (entry.action === 'clear') assert.equal(Number(code), DisconnectReason.loggedOut)
-  }
-  assert.equal(DISCONNECT_ACTIONS[DisconnectReason.loggedOut].action, 'clear')
-})

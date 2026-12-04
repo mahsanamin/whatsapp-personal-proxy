@@ -53,29 +53,3 @@ test('backfill never links an outgoing recipient to the owner sender number', ()
   backfillLidMap()
   assert.equal(db.prepare('SELECT pn FROM lid_map WHERE lid = ?').get(recipient), undefined)
 })
-
-test('backfill never links an outgoing 7.x recipient to the owner alt address', () => {
-  const recipient = '15555550402@lid'
-  const owner = '15555550502@s.whatsapp.net'
-  db.prepare('INSERT INTO messages (id, jid, timestamp, raw_json) VALUES (?, ?, ?, ?)').run('out7', recipient, '3', JSON.stringify({ key: { remoteJid: recipient, remoteJidAlt: owner, fromMe: true } }))
-  backfillLidMap()
-  assert.equal(db.prepare('SELECT pn FROM lid_map WHERE lid = ?').get(recipient), undefined)
-})
-
-test('backfill learns pairs from Baileys 7 keys, whichever side is the LID', () => {
-  const rows = [
-    ['in7a', { remoteJid: '15555550601@lid', remoteJidAlt: '15555550701@s.whatsapp.net', fromMe: false }],
-    ['in7b', { remoteJid: '15555550702@s.whatsapp.net', remoteJidAlt: '15555550602@lid', fromMe: false }],
-    ['grp7', { remoteJid: '120363000000000001@g.us', participant: '15555550603@lid', participantAlt: '15555550703@s.whatsapp.net', fromMe: false }],
-    ['in6', { remoteJid: '15555550604@lid', senderPn: '15555550704@s.whatsapp.net', fromMe: false }],
-  ]
-  for (const [id, key] of rows) {
-    db.prepare('INSERT INTO messages (id, jid, timestamp, raw_json) VALUES (?, ?, ?, ?)').run(id, key.remoteJid, '4', JSON.stringify({ key }))
-  }
-  backfillLidMap()
-  const pn = (lid) => db.prepare('SELECT pn FROM lid_map WHERE lid = ?').get(lid)?.pn
-  assert.equal(pn('15555550601@lid'), '15555550701@s.whatsapp.net')
-  assert.equal(pn('15555550602@lid'), '15555550702@s.whatsapp.net')
-  assert.equal(pn('15555550603@lid'), '15555550703@s.whatsapp.net')
-  assert.equal(pn('15555550604@lid'), '15555550704@s.whatsapp.net', 'messages stored under 6.7.x still backfill')
-})

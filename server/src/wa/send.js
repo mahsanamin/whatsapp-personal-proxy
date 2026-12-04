@@ -12,11 +12,6 @@
  * and then runs inside processingMutex. Flushing straight after the send would
  * run before buffering even starts, so wait for the tick, queue behind the
  * echo on the same mutex, and only then flush.
- *
- * Baileys 7 renamed that mutex to messageMutex and flushes a buffered call by
- * itself 100 ms after it returns, so the bug is fixed upstream. The explicit
- * flush stays: it is harmless, and it keeps the echo prompt rather than 100 ms
- * late. processingMutex is still accepted in case a socket carries the old name.
  */
 export async function sendMessage(sock, jid, content, options) {
   try {
@@ -31,8 +26,9 @@ export function flushAfterEcho(sock) {
     setImmediate(() => {
       let queued
       try {
-        const mutex = sock.messageMutex ?? sock.processingMutex
-        queued = mutex?.mutex ? mutex.mutex(async () => {}) : Promise.resolve()
+        queued = sock.processingMutex?.mutex
+          ? sock.processingMutex.mutex(async () => {})
+          : Promise.resolve()
       } catch (_) {
         queued = Promise.resolve()
       }

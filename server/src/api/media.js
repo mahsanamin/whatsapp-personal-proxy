@@ -50,11 +50,11 @@ function buildContent({ kind, buffer, mimetype, filename, caption, gif }) {
 /**
  * Send a prepared voice note with its waveform.
  *
- * sock.sendMessage could not do this in Baileys 6.7.x: for every ptt audio it
- * computed the waveform itself through an optional decoder package we do not
- * install, and on failure wrote undefined over the caller's waveform. The phone
- * then drew a flat line. Baileys 7 keeps a waveform the caller passes, so it is
- * passed in and also put back after the build, which holds for either version.
+ * sock.sendMessage cannot do this: for every ptt audio Baileys computes the
+ * waveform itself through an optional decoder package we do not install, and on
+ * failure it writes undefined over whatever waveform the caller passed. The
+ * phone then draws a flat line. So build the message the way sendMessage does,
+ * put the waveform back, and relay it.
  */
 async function sendVoiceNote(sock, jid, note, options) {
   const msg = await generateWAMessage(jid, {
@@ -62,7 +62,6 @@ async function sendVoiceNote(sock, jid, note, options) {
     mimetype: note.mimetype,
     ptt: true,
     seconds: note.seconds,
-    waveform: note.waveform,
   }, {
     userJid: sock.user.id,
     upload: sock.waUploadToServer,
@@ -73,10 +72,9 @@ async function sendVoiceNote(sock, jid, note, options) {
   await sock.relayMessage(jid, msg.message, { messageId: msg.key.id })
   // sendMessage emits our own message so the console sees the echo; keep that.
   // upsertMessage is a Baileys buffered function: it switches event buffering
-  // on. Baileys 6.7.x left flushing to the socket's own processing loop, so a
-  // call from here held messages.upsert until some unrelated incoming message
-  // flushed it. Baileys 7 flushes 100 ms later by itself; flushing here keeps
-  // the echo immediate.
+  // on and leaves flushing to the socket's own processing loop. Called from
+  // here, outside that loop, it would hold messages.upsert and every other
+  // bufferable event until some unrelated incoming message flushed them.
   sock.upsertMessage(msg, 'append').catch(() => {}).finally(() => sock.ev.flush())
   return msg
 }

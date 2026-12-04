@@ -78,26 +78,6 @@ Baileys speaks the WhatsApp multi-device protocol as a linked device — the sam
 WhatsApp Web is. Credentials live in `data/wa-session/` as Baileys' multi-file auth state.
 **That directory is a credential**: anyone holding it can impersonate the account.
 
-### The Baileys 7 session migration
-
-Baileys 7 reads a 6.7.x session folder as it is, so the upgrade needs no relink. On
-connect, though, it moves the Signal sessions stored under phone numbers to LID ones and
-deletes the old files. Baileys 6.7.x cannot use the result, so that change only goes one
-way.
-
-Before the first 7.x connect, `wa/client.js` copies the folder once
-(`util/sessionBackup.js`) to `wa-session/.backups/pre-baileys7-<time>/`. The copy sits
-inside the session folder because in Docker that folder is its own volume, and anything
-next to it would be lost when the container is recreated. A marker file,
-`.wpp-backup-baileys7`, stops the copy from being made again on every restart. A folder
-with no `creds.json` is only marked, because there is nothing to keep. The backup holds
-the same credentials as the live folder, so treat it the same way. Logging out (close
-code 401) clears the whole folder, the backup included, because by then those
-credentials are dead anyway.
-
-To roll back to 6.7.x, stop the server, replace the session folder's contents with the
-backup's files, and start the 6.7.x image.
-
 Linking happens only in the web console. The server emits QR codes on an event bus; the
 console polls `/api/auth/wa/status` and renders them. A QR expires after roughly 20
 seconds, so the status endpoint nulls anything older than 25 to avoid showing a dead code.
@@ -126,9 +106,8 @@ cannot be recreated without the phone:
 | other | (unknown, or no code) | Normal retry. |
 
 A normal retry waits 1 second, doubling up to 60 seconds. A slow retry waits 5 minutes,
-doubling up to 30 minutes. The codes are Baileys' `DisconnectReason`, unchanged from
-6.7.24 to 7.0.2. `tests/reconnect.test.js` fails if an upgrade adds a code the table
-does not cover.
+doubling up to 30 minutes. The codes are Baileys 6.7.24's `DisconnectReason`, so check
+the table again whenever Baileys is upgraded.
 
 Retries go through the connection gate (`util/connectionGate.js`), so a socket that has
 been replaced cannot schedule one. Each retry is logged when it is scheduled, and when it
@@ -166,12 +145,7 @@ Chats often arrive under the LID while contact names arrive under the PN — so 
 cross-referencing them, chats show up nameless and half a DM goes missing.
 
 The `lid_map` table holds the correspondence, populated from contact events, chat
-objects, `lid-mapping.update`, history-sync `lidPnMappings`, and message keys. Baileys 7
-puts the other address on the key as `remoteJidAlt` (direct chats) or `participantAlt`
-(groups). Messages stored under 6.7.x carry `senderPn` / `senderLid` and
-`participantPn` / `participantLid` instead. `util/lidPairs.js` and `backfillLidMap` read
-both shapes. On a message we sent, `remoteJidAlt` is our own other address, so it is
-never paired with the chat.
+objects, `lid-mapping.update`, and message keys (`senderPn` / `senderLid` and participant counterparts).
 Two things depend on it:
 
 - **Names** propagate in both directions when a mapping is learned (`wa/client.js`).
