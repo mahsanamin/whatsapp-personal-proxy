@@ -18,12 +18,17 @@ updates:
       npm-minor-and-patch:
         update-types: [minor, patch]
     ignore:
-      # 6.17.16 was published by mistake in 2025-03, is deprecated, and has a
-      # message-spoofing vulnerability (GHSA-qvv5-jq5g-4cgg). To semver it is newer
-      # than 6.7.x, so without this rule it would be offered as a minor update.
-      # package.json also pins Baileys to ~6.7.x for the same reason.
+      # Baileys follows WhatsApp's protocol, so a minor or major release is a
+      # deliberate upgrade with its own review (as 6.7 -> 7.0 was). Only 7.0.x
+      # patches are offered automatically; package.json pins ~7.0.x to match.
+      # Pre-releases (-rc...) are never offered while we are on a stable version.
       - dependency-name: "@whiskeysockets/baileys"
-        versions: [">=6.8.0 <7.0.0"]
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # 6.17.16 was published by mistake in 2025-03, is deprecated, and has a
+      # message-spoofing vulnerability (GHSA-qvv5-jq5g-4cgg). Nothing below 7.0
+      # is newer than what we run, but keep the whole 6.x line out explicitly.
+      - dependency-name: "@whiskeysockets/baileys"
+        versions: ["< 7.0.0"]
 
   - package-ecosystem: docker
     directories:

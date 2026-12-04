@@ -2,7 +2,9 @@
  * What to do when the WhatsApp socket closes, by close code.
  *
  * One table, so a Baileys upgrade that renumbers or adds DisconnectReason
- * values changes one place. Codes are Baileys 6.7.24's DisconnectReason.
+ * values changes one place. Codes are Baileys' DisconnectReason, unchanged
+ * from 6.7.24 to 7.0.2; tests/reconnect.test.js checks them against the
+ * installed version.
  *
  * Only `loggedOut` destroys the credentials. Every other code keeps them and
  * keeps retrying: on 2026-12-01 a run of 503s ended in 3.5 days of silence,

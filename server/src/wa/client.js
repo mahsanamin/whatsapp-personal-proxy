@@ -15,6 +15,8 @@ import { saveContactName, repairContactNames } from '../db/contactNames.js'
 import { applyUnreadUpdate, unreadState, recordUnreadMessage, applyUnreadReceipt } from '../db/unread.js'
 import { incomingContact } from '../util/contactIdentity.js'
 import { jidUser } from '../util/jid.js'
+import { lidPairsFromKey } from '../util/lidPairs.js'
+import { backupSessionOnce } from '../util/sessionBackup.js'
 import { createConnectionGate } from '../util/connectionGate.js'
 import { disconnectAction, retryDelay } from '../util/reconnectPolicy.js'
 import { createConnectionSupervisor } from '../util/connectionSupervisor.js'
@@ -106,6 +108,16 @@ export async function createWAClient(sessionPath, eventBus) {
   }
 
   sessionDir = sessionPath
+  // Baileys 7 rewrites the Signal sessions in this folder (phone-number
+  // sessions move to LID ones) and that cannot be undone. Keep one copy of the
+  // folder as it was before the first 7.x connect, so a rollback to 6.7.x has
+  // something to restore.
+  try {
+    const backup = backupSessionOnce(sessionPath, 'baileys7')
+    if (backup.created) logger.warn({ backup: backup.path, files: backup.files }, 'copied the WhatsApp session before its first Baileys 7 connect')
+  } catch (err) {
+    logger.error({ err: err.message }, 'could not back up the WhatsApp session before the Baileys 7 migration')
+  }
   const { state, saveCreds } = await useMultiFileAuthState(sessionPath)
   refreshLinked()
   rememberMyJids(state.creds)
@@ -143,8 +155,12 @@ export async function createWAClient(sessionPath, eventBus) {
     printQRInTerminal: false,
     syncFullHistory: true,
     mediaCache: undefined,
+    // Baileys answers a peer's retry receipt with whatever this returns, so it
+    // must only ever return messages this account sent. Returning a received
+    // one would let its sender have it re-sent under our identity
+    // (GHSA-mchp-4q3r-rw7m).
     getMessage: async (key) => {
-      const msg = db.prepare('SELECT raw_json FROM messages WHERE id = ?').get(key.id)
+      const msg = db.prepare('SELECT raw_json FROM messages WHERE id = ? AND is_from_me = 1').get(key.id)
       if (msg?.raw_json) {
         const parsed = JSON.parse(msg.raw_json, BufferJSON.reviver)
         return parsed.message
@@ -320,28 +336,10 @@ export async function createWAClient(sessionPath, eventBus) {
     }
   }
 
-  // Extract the LID/phone-number correspondence from a message key.
-  //
-  // Baileys 6.7.x carries the counterpart address on the key itself:
-  // senderPn/senderLid for direct chats, participantPn/participantLid inside
-  // groups. An earlier version of this code looked for remoteJidAlt and
-  // participantAlt, which this Baileys never emits — so lid_map stayed empty,
-  // names never propagated, and every contact appeared twice in the chat list,
-  // once per address.
+  // Extract the LID/phone-number correspondence from a message key. The
+  // field names changed in Baileys 7; lidPairsFromKey reads both versions.
   function extractMappingFromMessage(msg) {
-    const key = msg.key
-    if (!key) return
-
-    // Direct chat filed under the LID; the key names the phone number.
-    if (!key.fromMe) storeLidMapping(key.remoteJid, key.senderPn)
-    // Direct chat filed under the phone number; the key names the LID.
-    if (!key.fromMe) storeLidMapping(key.senderLid, key.remoteJid)
-    storeLidMapping(key.senderLid, key.senderPn)
-
-    // Inside a group the sender is the participant, addressed either way.
-    storeLidMapping(key.participant, key.participantPn)
-    storeLidMapping(key.participantLid, key.participant)
-    storeLidMapping(key.participantLid, key.participantPn)
+    for (const { lid, pn } of lidPairsFromKey(msg.key)) storeLidMapping(lid, pn)
   }
 
   function syncUnread(chat, source = 'live') {

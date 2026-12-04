@@ -4,14 +4,15 @@ import { readFileSync } from 'node:fs'
 import { sendMessage } from '../src/wa/send.js'
 
 // A stand-in for the parts of a Baileys socket the helper touches, reproducing
-// the 6.7.24 ordering: the echo upsert is queued on process.nextTick after the
-// send resolves, runs inside processingMutex, and switches buffering on.
-function fakeSocket({ fail = false } = {}) {
+// its ordering: the echo upsert is queued on process.nextTick after the send
+// resolves, runs inside the message mutex, and switches buffering on. Baileys
+// 7 calls that mutex messageMutex; 6.7.24 called it processingMutex.
+function fakeSocket({ fail = false, mutexName = 'messageMutex' } = {}) {
   const events = []
   let chain = Promise.resolve()
   const sock = {
     buffering: false,
-    processingMutex: {
+    [mutexName]: {
       mutex(work) {
         chain = chain.then(work)
         return chain
@@ -28,7 +29,7 @@ function fakeSocket({ fail = false } = {}) {
       if (fail) throw new Error('refused')
       const msg = { key: { id: options?.messageId || 'ID1', remoteJid: jid } }
       process.nextTick(() => {
-        sock.processingMutex.mutex(async () => {
+        sock[mutexName].mutex(async () => {
           sock.buffering = true
           events.push('echo')
         })
@@ -48,6 +49,19 @@ test('the buffer is flushed after the echo turns buffering on, not before', asyn
   await settle()
   assert.deepEqual(events, ['send', 'echo', 'flush'])
   assert.equal(sock.buffering, false, 'events would sit in the buffer until an unrelated message arrived')
+})
+
+test('the old processingMutex name still orders the flush after the echo', async () => {
+  const { sock, events } = fakeSocket({ mutexName: 'processingMutex' })
+  await sendMessage(sock, '15555550100@s.whatsapp.net', { text: 'hi' })
+  await settle()
+  assert.deepEqual(events, ['send', 'echo', 'flush'])
+})
+
+test('the installed Baileys socket still exposes the mutex the flush waits on', () => {
+  const src = readFileSync(new URL('./Socket/messages-send.js', import.meta.resolve('@whiskeysockets/baileys')), 'utf8')
+  assert.match(src, /messageMutex\.mutex\(\(\) => upsertMessage\(fullMsg, 'append'\)\)/,
+    'Baileys no longer echoes sends inside messageMutex; flushAfterEcho would flush before the echo')
 })
 
 test('a caller-chosen message id is passed through', async () => {

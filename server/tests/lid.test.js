@@ -1,28 +1,65 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { lidPairsFromKey } from '../src/util/lidPairs.js'
 
 // These pin the two mistakes that made every contact show up twice: reading
-// message-key fields that this Baileys version does not emit, and listing the
+// message-key fields that the running Baileys does not emit, and listing the
 // two addresses of one person as two chats. Both were invisible in unit tests
 // until they were pinned as source-level contracts, because the bug was a
 // wrong field *name* rather than wrong logic.
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 
-test('LID mapping is read from the key fields Baileys actually emits', () => {
+const pnA = '15555550101@s.whatsapp.net'
+const lidA = '15555550201@lid'
+const pnB = '15555550102@s.whatsapp.net'
+const lidB = '15555550202@lid'
+
+test('client.js learns LID pairs through lidPairsFromKey', () => {
   const src = read('../src/wa/client.js')
-  for (const field of ['senderPn', 'senderLid', 'participantPn', 'participantLid']) {
-    assert.ok(src.includes(`key.${field}`), `client.js no longer reads key.${field}`)
-  }
+  assert.ok(src.includes('lidPairsFromKey(msg.key)'), 'live messages no longer feed lid_map from their keys')
 })
 
-test('the abandoned key field names are not reintroduced', () => {
-  const src = read('../src/wa/client.js')
-  for (const field of ['remoteJidAlt', 'participantAlt']) {
-    assert.ok(
-      !src.includes(`key.${field}`),
-      `key.${field} does not exist in Baileys 6.7.x; reading it silently empties lid_map`,
-    )
+test('a Baileys 7 direct-chat key pairs remoteJid with remoteJidAlt, either way round', () => {
+  assert.deepEqual(lidPairsFromKey({ remoteJid: lidA, remoteJidAlt: pnA, fromMe: false }), [{ lid: lidA, pn: pnA }])
+  assert.deepEqual(lidPairsFromKey({ remoteJid: pnA, remoteJidAlt: lidA, fromMe: false }), [{ lid: lidA, pn: pnA }])
+})
+
+test('a Baileys 7 group key pairs participant with participantAlt', () => {
+  const key = { remoteJid: '120363000000000001@g.us', participant: lidB, participantAlt: pnB, fromMe: false }
+  assert.deepEqual(lidPairsFromKey(key), [{ lid: lidB, pn: pnB }])
+})
+
+test('our own direct message never pairs the chat with our own alt address', () => {
+  // Baileys fills remoteJidAlt from the sender, which is us.
+  assert.deepEqual(lidPairsFromKey({ remoteJid: lidA, remoteJidAlt: pnB, fromMe: true }), [])
+  assert.deepEqual(lidPairsFromKey({ remoteJid: lidA, senderPn: pnB, fromMe: true }), [])
+})
+
+test('keys stored under Baileys 6.7.x still yield their pairs', () => {
+  assert.deepEqual(lidPairsFromKey({ remoteJid: lidA, senderPn: pnA }), [{ lid: lidA, pn: pnA }])
+  assert.deepEqual(lidPairsFromKey({ remoteJid: pnA, senderLid: lidA }), [{ lid: lidA, pn: pnA }])
+  assert.deepEqual(
+    lidPairsFromKey({ remoteJid: '1@g.us', participant: lidB, participantPn: pnB, participantLid: lidB }),
+    [{ lid: lidB, pn: pnB }],
+    'the same pair seen twice is reported once',
+  )
+})
+
+test('nothing is paired when both sides are the same kind or one is missing', () => {
+  assert.deepEqual(lidPairsFromKey({ remoteJid: pnA, remoteJidAlt: pnB }), [])
+  assert.deepEqual(lidPairsFromKey({ remoteJid: '1@g.us', participant: lidB }), [])
+  assert.deepEqual(lidPairsFromKey({ remoteJid: lidA, remoteJidAlt: '12345@newsletter' }), [])
+  assert.deepEqual(lidPairsFromKey(undefined), [])
+  assert.deepEqual(lidPairsFromKey({ remoteJid: lidA, remoteJidAlt: { not: 'a string' } }), [])
+})
+
+test('the installed Baileys still names the alt fields lidPairsFromKey reads', () => {
+  // The bug this guards: reading key fields the running Baileys does not emit
+  // empties lid_map without any error, and every contact shows up twice.
+  const decode = readFileSync(new URL('./Utils/decode-wa-message.js', import.meta.resolve('@whiskeysockets/baileys')), 'utf8')
+  for (const field of ['remoteJidAlt:', 'participantAlt:']) {
+    assert.ok(decode.includes(field), `Baileys no longer sets key.${field.slice(0, -1)}; update util/lidPairs.js`)
   }
 })
 
@@ -132,4 +169,14 @@ test('a sender label is only drawn in group chats', () => {
     src.includes('msg.from_name ||'),
     'the bubble shows the raw JID again instead of preferring the resolved name',
   )
+})
+
+test('getMessage only hands Baileys messages this account sent', () => {
+  // Baileys re-sends whatever getMessage returns when a peer asks for a retry.
+  // A received message returned here could be re-sent under our identity
+  // (GHSA-mchp-4q3r-rw7m).
+  const src = read('../src/wa/client.js')
+  const body = src.match(/getMessage: async \(key\) => \{([\s\S]*?)\n    \},/)
+  assert.ok(body, 'getMessage not found')
+  assert.match(body[1], /is_from_me = 1/, 'getMessage can return a received message')
 })
