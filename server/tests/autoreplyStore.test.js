@@ -372,3 +372,24 @@ test('the owner writing by hand after a message is found on either address', () 
   add('after', LID, NOW + 3000)
   assert.deepEqual(store.ownMessageIdsSince({ chatAliases: [PN, LID], sinceMs: NOW }), ['after'])
 })
+
+test('the console simulation reports stop and repeat decisions across aliases without writing a decision', async () => {
+  const template = {
+    ...TEMPLATE, scope: { all_dms: true },
+    options: { cooldown_minutes: 0, conversation: { backoff_base_minutes: 0 } },
+    rules: [{ id: 'model', match: { types: ['text'] }, response: {
+      type: 'llm', model: 'fixture', instructions: 'Answer briefly.', fallback_text: 'Try a loop.',
+    } }],
+  }
+  const simulate = text => routes.get('POST /autoreply/test')({ ...session, body: { template, chat: LID, text } }, reply())
+  store.logDecision({ at: Date.now() - 120000, chat_jid: PN, action: 'sent', reply_text: 'Try a loop!' })
+  const stop = await simulate('Get lost. That puzzle is finished.')
+  assert.equal(stop.decision.reason, 'llm_stop_requested')
+  const repeat = await simulate('Which ribbon goes next?')
+  assert.equal(repeat.decision.reason, 'llm_repeat')
+  for (const result of [stop, repeat]) {
+    assert.equal(result.decision.action, 'skip')
+    assert.equal(result.decision.reply, null)
+  }
+  assert.equal(store.listDecisions({}).length, 1)
+})

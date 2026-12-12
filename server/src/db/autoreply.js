@@ -188,6 +188,10 @@ export function isAllowlisted(aliases) {
 
 // ─── Dedupe ──────────────────────────────────────────────────────────
 
+export function messageClaimed(messageId) {
+  return Boolean(db.prepare('SELECT 1 FROM autoreply_processed WHERE message_id = ?').get(messageId))
+}
+
 /** Claim a message id. False means it was already handled. */
 export function claimMessage(messageId, nowMs) {
   return db.prepare('INSERT OR IGNORE INTO autoreply_processed (message_id, at) VALUES (?, ?)')
@@ -248,6 +252,16 @@ export function recordManualReply(key, atMs) {
 
 export function isBotReply(messageId) {
   return Boolean(db.prepare('SELECT 1 FROM autoreply_decisions WHERE reply_message_id = ? LIMIT 1').get(messageId))
+}
+
+/** Last bot answer in this chat and mode within the rule's conversation window. */
+export function lastBotAnswer(aliases, action, sinceMs) {
+  if (!aliases.length) return null
+  return db.prepare(`
+    SELECT reply_text FROM autoreply_decisions
+    WHERE chat_jid IN (${placeholders(aliases)}) AND action = ? AND at >= ?
+    ORDER BY at DESC, id DESC LIMIT 1
+  `).get(...aliases, action, sinceMs)?.reply_text ?? null
 }
 
 /**

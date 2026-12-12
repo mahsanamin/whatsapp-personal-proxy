@@ -3,12 +3,13 @@ import pino from 'pino'
 import { config } from '../config.js'
 import { expandJids, canonicalJid, savedContactName } from '../db/lidmap.js'
 import {
-  activeRevision, isEnabled, loadActiveRuleSet, isAllowlisted, claimMessage, recordManualReply,
+  activeRevision, isEnabled, loadActiveRuleSet, isAllowlisted, claimMessage, messageClaimed, recordManualReply,
   isBotReply, logDecision, contactSnapshot, saveContact, prune, getServerLimits,
   recordDecryptFailure, wasDecryptFailure, pruneDecryptFailures, recentMessages, ownMessageIdsSince,
-  savedNameTokens, savedNamesFor,
+  savedNameTokens, savedNamesFor, lastBotAnswer,
 } from '../db/autoreply.js'
 import { decide, liveMessageRefusal, answerRefusal, isDecryptFailure, isManualReply, scopeRefusal } from '../util/autoreply.js'
+import { asksForSilence } from '../util/autoreplyQuality.js'
 import { writeLlmReply } from '../util/autoreplyLlm.js'
 import { ensureConnected, getOpenSocket, isOwnJid, recordSentMessage, toNumber, unwrapMessage } from './client.js'
 import { sendMessage } from './send.js'
@@ -65,7 +66,7 @@ export function senderIdentity(senderJid) {
  * reach a group; this holds even if a group gets through some other way, so
  * a group's members and their numbers never reach a model.
  */
-export async function writeGeneratedReply({ decision, ruleSet, message, chatAliases, messageId, nowMs }) {
+export async function writeGeneratedReply({ decision, ruleSet, message, chatAliases, messageId, nowMs, action = 'sent', canRetry }) {
   const response = decision.rule.response
   if (!chatAliases.length || chatAliases.some(jid => !/@(s\.whatsapp\.net|lid)$/.test(jid))) {
     const fallbackText = decision.generate.fallbackText
@@ -83,6 +84,8 @@ export async function writeGeneratedReply({ decision, ruleSet, message, chatAlia
       ? recentMessages({ chatAliases, excludeId: messageId, limit: response.context_messages })
       : [],
     incoming: { type: message.type, text: message.text },
+    previousAnswer: lastBotAnswer(chatAliases, action, nowMs - ruleSet.options.conversation.gap_minutes * 60_000),
+    canRetry,
     ownerName: config.ownerName,
     gateway: config.llmGateway,
     // In a direct chat the sender is the chat, so its saved names are theirs.
@@ -97,6 +100,9 @@ export async function writeGeneratedReply({ decision, ruleSet, message, chatAlia
 export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {}) {
   let queue = Promise.resolve()
   const pending = new Map()
+  // These stop messages have arrived while earlier work is still on the queue.
+  // Forget each notice as soon as intake processes it. A later turn can resume.
+  const arrivingStops = new Map()
 
   function enqueue(work) {
     queue = queue.then(work).catch(err => logger.warn({ err: err?.message }, 'auto-reply failed'))
@@ -140,6 +146,7 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
     if (activeRevision() !== turn.revision) return { reason: 'ruleset_changed' }
     if (row.mode === 'live' && (!turn.socket || turn.socket !== liveSocket())) return { reason: 'wa_disconnected' }
     const aliases = expandJids(chatJid)
+    if (aliases.some(jid => arrivingStops.has(jid))) return { reason: 'llm_stop_requested' }
     const nowMs = Date.now()
     const { limits } = getServerLimits()
     if (nowMs - turn.sentAtSeconds * 1000 > limits.maxAgeSeconds * 1000) return { reason: 'too_old' }
@@ -165,17 +172,25 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
     if (check.retryAt) return defer(turn, check.retryAt, check.limits.maxAgeSeconds)
     const { decision, message, nowMs } = check
     removePending(message.chatAliases, 'coalesced')
+    function changedContext(latest) {
+      if (message.chatAliases.some(jid => !latest.message.chatAliases.includes(jid))) return 'scope:aliases_changed'
+      if (latest.decision.generate.status !== decision.generate.status || latest.message.senderName !== message.senderName) return 'context_changed'
+      return null
+    }
     const written = await writeGeneratedReply({
       decision, ruleSet: turn.ruleSet, message, chatAliases: message.chatAliases, messageId: turn.base.message_id, nowMs,
+      action: turn.row.mode === 'live' ? 'sent' : 'dry_run',
+      canRetry: () => {
+        const latest = checkTurn(turn)
+        return Boolean(latest.decision && !changedContext(latest))
+      },
     })
     if (!written.text) return skip(turn, written.reason)
     const latest = checkTurn(turn)
     if (latest.reason) return skip(turn, latest.reason)
     if (latest.retryAt) return defer(turn, latest.retryAt, latest.limits.maxAgeSeconds)
-    if (message.chatAliases.some(jid => !latest.message.chatAliases.includes(jid))) return skip(turn, 'scope:aliases_changed')
-    if (latest.decision.generate.status !== decision.generate.status || latest.message.senderName !== message.senderName) {
-      return skip(turn, 'context_changed')
-    }
+    const changed = changedContext(latest)
+    if (changed) return skip(turn, changed)
     return deliver(turn.row, turn.chatJid, { ...turn.base, at: Date.now() }, written, turn.socket)
   }
 
@@ -183,10 +198,21 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
     const receivedAtMs = Date.now()
     const revision = activeRevision()
     const socket = liveSocket()
-    return enqueue(() => handle(raw, normalized, upsertType, receivedAtMs, revision, socket))
+    // Only a fresh, in-scope stop matching an LLM rule can interrupt generation.
+    // Preview it without claiming the ID or changing counters out of order.
+    let stopKey
+    if (!normalized?.is_from_me && normalized?.type === 'text' && asksForSilence(normalized.body)
+        && handle(raw, normalized, upsertType, receivedAtMs, revision, socket, true)) {
+      stopKey = expandJids(normalized.jid)[0]
+      arrivingStops.set(stopKey, normalized.id)
+    }
+    return enqueue(() => {
+      if (stopKey && arrivingStops.get(stopKey) === normalized.id) arrivingStops.delete(stopKey)
+      return handle(raw, normalized, upsertType, receivedAtMs, revision, socket)
+    })
   }
 
-  async function handle(raw, normalized, upsertType, receivedAtMs, revision, socket) {
+  function handle(raw, normalized, upsertType, receivedAtMs, revision, socket, previewStop = false) {
     const nowMs = Date.now()
     const sentAtSeconds = toNumber(raw?.messageTimestamp)
     // Read per message, so a limit changed in the console applies without a restart.
@@ -210,14 +236,19 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
     if (!active?.ruleSet) return
     const { row, ruleSet } = active
 
-    if (!claimMessage(normalized.id, nowMs)) return
-    prune(nowMs)
+    if (previewStop) {
+      if (messageClaimed(normalized.id)) return
+    } else {
+      if (!claimMessage(normalized.id, nowMs)) return
+      prune(nowMs)
+    }
 
     const chatJid = normalized.jid
     const aliases = expandJids(chatJid)
     const outOfScope = scopeRefusal(ruleSet.scope, {
       chatJid, aliases, allowlisted: isAllowlisted(aliases), isOwn: isOwnJid(chatJid),
     })
+    if (outOfScope && previewStop) return
     if (outOfScope === 'blocklisted') {
       logDecision({ at: nowMs, chat_jid: chatJid, message_id: normalized.id, ruleset_id: row.id, ruleset_name: row.name, action: 'skipped', reason: 'blocklisted' })
       return
@@ -234,6 +265,7 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
       sentAtSeconds, receivedAtMs, nowMs, maxAgeSeconds,
     })
     if (refused) {
+      if (previewStop) return
       logDecision({ at: nowMs, chat_jid: chatJid, message_id: normalized.id, ruleset_id: row.id, ruleset_name: row.name, action: 'skipped', reason: refused })
       return
     }
@@ -243,7 +275,6 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
     const snapshot = contactSnapshot({
       ruleSet, rulesetId: row.id, chatJid, senderJid: normalized.from_jid, text: normalized.body, action, nowMs,
     })
-    saveContact(snapshot.contactKey, snapshot.contactUpdate, nowMs)
 
     const message = { type: normalized.type, text: normalized.body, chatAliases: aliases, ...sender }
     const decision = decide({
@@ -253,6 +284,9 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
       stats: snapshot.stats,
       limits,
     })
+
+    if (previewStop) return decision.reason === 'llm_stop_requested'
+    saveContact(snapshot.contactKey, snapshot.contactUpdate, nowMs)
 
     const base = {
       at: nowMs, chat_jid: chatJid, message_id: normalized.id,
@@ -275,6 +309,7 @@ export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {
       return runLlm(turn, initial)
     }
     if (decision.action === 'skip') {
+      if (decision.reason === 'llm_stop_requested') removePending(aliases, decision.reason)
       logDecision({ ...base, action: 'skipped', reason: decision.reason })
       return
     }

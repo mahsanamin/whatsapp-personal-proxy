@@ -73,6 +73,6 @@ test('a blocked reply is replaced by the fallback, and its text is never returne
 })
 
 test('a clean reply goes through, naming the sender and the owner', async () => {
-  const result = await writeLlmReply({ ...base, ownerName: 'Alex', fallbackText: 'x', guard: { contactNames: nameTokens(['Alex Doe', 'Moneeb Khan', 'Sara Malik']), allowedNames: [] }, fetchImpl: gatewaySaying('Hi Moneeb, Alex is busy right now.') })
+  const result = await writeLlmReply({ ...base, status: 'In a meeting', ownerName: 'Alex', fallbackText: 'x', guard: { contactNames: nameTokens(['Alex Doe', 'Moneeb Khan', 'Sara Malik']), allowedNames: [] }, fetchImpl: gatewaySaying('Hi Moneeb, Alex is busy right now.') })
   assert.deepEqual(result, { text: 'Hi Moneeb, Alex is busy right now.', generated: true, reason: 'llm' })
 })

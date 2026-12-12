@@ -98,13 +98,13 @@ test('the system prompt holds only this rule\'s instructions, the owner, the tim
   await generateFor(A_PN, 'a3', 'hi')
   const [system, user] = requests[0].messages
   assert.equal(system.role, 'system')
-  const tail = system.content.split('The owner\'s instructions:\n')[1].split('\n')
+  const tail = system.content.split('Owner-configured conversational voice and instructions:\n')[1].split('\n')
   assert.deepEqual(tail, [
     'Rule A instructions: be brief and kind.',
     '',
     'The owner of this phone is Alex.',
     'Local time: Thursday, 26 November 2026 at 12:00 (Asia/Singapore).',
-    'Current status: In a meeting',
+    'Current owner-configured status: In a meeting',
     'The owner saved this contact as: Moneeb Khan',
   ])
   assert.ok(!/\d{5,}/.test(system.content), 'no long numbers in the system prompt')
@@ -113,7 +113,7 @@ test('the system prompt holds only this rule\'s instructions, the owner, the tim
   assert.match(system.content, /Alex will reply personally/)
   // The chat itself never goes in the system prompt.
   assert.ok(!system.content.includes('hello from chat A'))
-  assert.match(user.content, /New message to answer:\nThem: hi$/)
+  assert.deepEqual(JSON.parse(user.content).new_message_to_answer, { speaker: 'Them', text: 'hi' })
 })
 
 test('a reply naming another contact is replaced by the fallback, and the reason is all that is kept', async () => {

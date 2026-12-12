@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { asksForSilence } from './autoreplyQuality.js'
 
 export const FORMAT_VERSION = 1
 export const MODES = ['off', 'dry_run', 'live']
@@ -1104,6 +1105,10 @@ export function decide({ ruleSet, message, nowMs, stats = {}, limits }) {
     return true
   })
   if (!rule) return outside ? skip('outside_active_hours', outside) : skip('no_match')
+
+  if (rule.response.type === 'llm' && message.type === 'text' && asksForSilence(message.text)) {
+    return skip('llm_stop_requested', rule)
+  }
 
   const quiet = rule.quiet_hours !== undefined ? rule.quiet_hours : options.quiet_hours
   if (quiet && findWindow(quiet, clock)) return skip('quiet_hours', rule)

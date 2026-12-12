@@ -212,9 +212,25 @@ nothing was sent. `<why>` is one of `not_configured`, `timeout`, `network`, `htt
 `bad_json`, `no_content`, `empty` or `too_long`. A reply the privacy guard refused is
 logged as `llm_blocked:<kind>` whether or not a fallback was sent (see the next section).
 
-For a follow-up question, the model can use earlier turns and its own sent replies in
-this DM. Set `context_messages` to zero to send only the incoming turn. Your rule's
-instructions still determine what it may answer.
+Each model request carries the incoming text and labels who wrote each earlier turn.
+The assistant follows the rule's voice and language, takes corrections from the sender,
+and answers recall questions from this chat. Its earlier replies provide conversation
+history. Only current owner-supplied information can support an answer about availability,
+and the assistant mentions it only when asked. Set `context_messages` to zero to omit history.
+
+A direct request for silence in English or Roman Urdu skips generation
+(`llm_stop_requested`) and cancels outstanding model replies in that DM. The next
+message can start the conversation again. The model can also choose silence in its
+ordinary call for a dismissal in another language (`llm_chose_silence`).
+
+WPP checks the draft against the last bot answer in this DM, across its known aliases,
+within the configured conversation gap. It ignores case, whitespace and final periods
+or exclamation marks. Dry runs compare dry-run answers, and the console simulation
+compares sent answers. An exact repeat, a canned availability claim with no supplied
+status, or a first-person claim about being in the owner's physical situation gets at
+most one correction attempt. The assistant reports a supplied owner status in the
+third person. If correction fails, WPP suppresses the reply and fallback. The log
+records `llm_repeat`, `llm_unsupported_status` or `llm_owner_voice`.
 
 When only the minimum gap prevents an LLM reply, WPP waits until the gap ends. Other
 chats can receive replies during that wait. Several eligible messages in one DM share
@@ -232,7 +248,7 @@ send, logged when the send completes. If you write
 in the chat by hand while the model is working, the reply is dropped
 (`manual_reply_pause`). In `dry_run` the model is called too, so the log shows what would
 have been sent. Replies are handled one at a time, so a slow gateway delays other
-auto-replies by up to the timeout, and a message that waited longer than "Ignore
+auto-replies while a request or its single correction is in flight, and a message that waited longer than "Ignore
 messages older than" is skipped as `too_old`. The gateway is set with `LLM_GATEWAY_URL` and `LLM_GATEWAY_API_KEY` (see
 `docs/configuration.md`).
 
@@ -258,8 +274,8 @@ before calling it (`llm_blocked:not_direct_chat`).
 - Your name (`OWNER_NAME`), the local time, the matching window's `status`, and the
   name you saved for this sender, if any.
 - The last `context_messages` messages of this chat only, read across its own phone-number
-  and device addresses, and the new message. Lines are labelled "Them", "Owner" or
-  "Auto-reply". No numbers or addresses are added.
+  and device addresses, and the new message. Each turn has a speaker field labelled
+  "Them", "Owner" or "Auto-reply". No numbers or addresses are added.
 
 It is never sent other chats, other contacts' names, the scope, chat or block lists,
 other rules or their instructions, or the fallback text.
