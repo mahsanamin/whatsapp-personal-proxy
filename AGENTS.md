@@ -1,57 +1,84 @@
-# Working on this repository
+# Working on WhatsApp Personal Proxy
 
-Start with `CLAUDE.md` for the shape of the project, then `docs/ai_rules/` for the rules
-any change must follow. `docs/project-structure.md` says where a given change belongs.
+WPP runs a Fastify server linked to a WhatsApp account through Baileys. It stores
+messages in SQLite. The owner uses the React web console. Other machines use the
+single-file Python CLI, `wpp`, with a scoped bearer token.
 
-## At the start of a coding session: check for a newer stable Baileys
+## Working with Codex
 
-Baileys follows WhatsApp's protocol, and WhatsApp changes it without notice. Fall behind
-and the linked device stops working, so check this before other work. Node is not on the
-host, so run it in a container:
+Carry an authorized task through implementation and verification. Use the permissions
+available in the session, resolve routine choices independently, and continue after
+recoverable failures. An explicit instruction limiting the files or actions takes
+precedence. Ask only when progress requires missing information or new authorization.
 
-```bash
+For a local CLI session with full filesystem access and no command approval prompts,
+launch from this checkout with `codex --sandbox danger-full-access --ask-for-approval never`.
+The launcher and any managed policy determine the effective permissions. Editing
+this file cannot change the sandbox of a running session.
+
+## Start of a coding session
+
+Check the published Baileys versions against the resolved version at
+`packages["node_modules/@whiskeysockets/baileys"].version` in `server/package-lock.json`.
+Use local npm or run the same query in Docker:
+
+```sh
+npm view @whiskeysockets/baileys versions --json
+# Docker alternative
 docker run --rm node:24-alpine npm view @whiskeysockets/baileys versions --json
 ```
 
-Ignore anything with a pre-release suffix (`-rc`, `-beta`, ...), and ignore 6.17.16,
-which is deprecated and vulnerable (`npm view @whiskeysockets/baileys@<version> deprecated`
-says so). If a stable version newer than the one in `server/package-lock.json` is left,
-tell the user before doing anything else. Never move to a pre-release.
+Compare versions numerically. Exclude prereleases and the deprecated 6.17.16.
+Check the candidate with `npm view @whiskeysockets/baileys@<version> deprecated`.
+If a newer supported stable release is available, tell the user before other coding
+work. A version check alone does not authorize a dependency upgrade.
 
-## Before you change anything
+## Where to look
 
-1. `docs/ai_rules/security.md` — this proxy holds a live WhatsApp account. A mistake here
-   does not corrupt data, it lets someone else be you.
-2. `docs/ai_rules/code-conventions.md` — especially: the `wpp` CLI takes **no**
-   dependencies, ever. That is what makes it installable anywhere with one `curl`.
-3. `docs/ai_rules/adding-endpoints.md` — if you are adding a route.
+| When working on | Read |
+| --- | --- |
+| Setup and stack commands | [README](README.md), [configuration](docs/configuration.md), and the `proxy` script |
+| Server, console, or CLI changes | [Architecture](docs/architecture.md), [project structure](docs/project-structure.md), and the rules for [security](docs/ai_rules/security.md), [code conventions](docs/ai_rules/code-conventions.md), [error handling](docs/ai_rules/error-handling.md), and [testing](docs/ai_rules/testing.md) |
+| Routes, guards, or scopes | [Adding endpoints](docs/ai_rules/adding-endpoints.md) and [API reference](docs/endpoints.md). Verify the route registration in `server/src/index.js` and the guard in the handler's route options. |
+| CLI changes or agent use | [CLI reference](docs/cli.md) and [agent usage](docs/llm-reference.md). Keep `wpp` a single Python file using only the standard library. |
+| Auto-reply | [Rule format, limits, privacy, and simulation](docs/autoreply.md) |
+| An upcoming feature | [Feature brief workflow](features/README.md) and the corresponding brief in `features/upcoming/` |
 
-## Checks
+## Behavior to preserve
 
-```bash
-./proxy test    # server (node:test) + CLI (unittest)
-```
+- nginx strips `/api/` when proxying REST requests. Declare `/channels` in Fastify
+  and call `/api/channels` at the edge. The console WebSocket uses `/ws`. The Vite
+  dev server and production UI container both listen on port 5973.
+- An authenticated console session passes `requireScope`. A bearer token alone
+  cannot pass `requireSession`. Token sends require the destination's send scope
+  and, for non-personal DMs and groups, an allow-list match. See
+  `server/src/util/sendPermission.js`. Keep the general `POST /send` session-only.
+- The public bootstrap route `/api/cli/wpp` serves the CLI without credentials.
+  Treat the linked-device session directory and CLI tokens as credentials.
+- For DM history, use `expandJids()` in `server/src/db/lidmap.js` to read both
+  the phone-number and linked-device JIDs. Keep per-message failure handling in
+  `server/src/wa/client.js` so one malformed event cannot interrupt the batch.
+- Media download is on demand by default. With `MEDIA_AUTO_DOWNLOAD=1` or
+  `true`, ingestion can archive eligible media subject to
+  `MEDIA_AUTO_DOWNLOAD_MAX_MB`. See `server/src/config.js` and `archiveMedia()`
+  in `server/src/wa/client.js` when changing this behavior.
+- Use a separate least-privilege token for each CLI client. CLI operations normally
+  return JSON on stdout and structured failures on stderr with a nonzero exit.
+  `wpp watch` streams events. Pass `--yes` only for the exact write the user
+  authorized. For a send, authorization must cover the recipient and message.
 
-`.githooks/pre-push` additionally builds the UI, audits dependencies, and sweeps for
-leaked personal data. Enable it once: `git config core.hooksPath .githooks`.
+## Verification
 
-## Things that look like bugs but are not
+Run `./proxy test` from the repository root for server and CLI changes. The server
+suite uses Node 24 or later and installed server dependencies, including native
+`better-sqlite3`. The script prefers local npm and falls back to a Node 24 Docker
+container. The CLI suite uses host Python 3. Check the output for both suites
+because the script skips a suite when its runner is unavailable.
 
-- **Routes have no `/api` prefix.** nginx strips it. `/channels` is served at
-  `/api/channels`.
-- **`requireScope` lets a console session through unconditionally.** The console is the
-  owner. A route guarded only by `requireSession` is therefore console-only.
-- **`/api/cli/wpp` is unauthenticated.** A new machine needs the script before it has a
-  token, and the script holds no secrets.
-- **The UI container listens on 5973, not 80.** So one nginx upstream is correct in both
-  development and production.
-- **Message ingestion swallows per-message errors.** WhatsApp sends message types this
-  code has never seen; one bad payload must not kill the socket.
+For the UI unread flow, run `npm --prefix ui run test:browser` with UI dependencies
+and Chromium installed. Set `BROWSER_EXECUTABLE` if Chromium is outside the test's
+default path. This browser check runs separately from `./proxy test`.
 
-## Using WPP as an agent
-
-Install the CLI, connect it with its own scoped token, and read `docs/cli.md`. The output
-is JSON on stdout, structured errors on stderr, nonzero exit on failure.
-
-**Only pass `--yes` to a write after the user has authorized that exact recipient and
-message.** Sending a WhatsApp message is not reversible.
+Enable the pre-push hook once per clone with `git config core.hooksPath .githooks`.
+See [.githooks/pre-push](.githooks/pre-push) for its server syntax check, UI build,
+CLI checks, unit suites, package checks, dependency audits, and personal-data sweep.
