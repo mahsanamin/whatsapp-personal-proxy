@@ -13,6 +13,7 @@ import { repairMessageTimestamps, repairUnknownMessages } from './db/repair.js'
 import { requireSession } from './middleware/session.js'
 import { createWAClient, startConnectionSupervisor } from './wa/client.js'
 import { connectionHealth } from './util/connectionSupervisor.js'
+import { createHistorySyncTracker } from './util/historySync.js'
 
 // Route imports
 import consoleSendRoutes from './api/consoleSend.js'
@@ -64,6 +65,7 @@ eventBus.waStatus = 'close'
 eventBus.waStatusSince = Date.now()
 eventBus.waDownSince = Date.now()
 eventBus.lastQr = null
+eventBus.historySync = createHistorySyncTracker()
 fastify.decorate('eventBus', eventBus)
 fastify.decorate('requireSession', requireSession)
 

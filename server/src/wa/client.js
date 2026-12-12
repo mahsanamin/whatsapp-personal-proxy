@@ -372,7 +372,8 @@ export async function createWAClient(sessionPath, eventBus) {
   })
 
   // ─── History sync ─────────────────────────────────────────────────
-  sock.ev.on('messaging-history.set', ({ messages: msgs, chats, contacts, lidPnMappings }) => {
+  sock.ev.on('messaging-history.set', ({ messages: msgs, chats, contacts, lidPnMappings, progress }) => {
+    eventBus.historySync?.record({ chats, contacts, messages: msgs, progress })
     // Process LID-PN mappings FIRST so names can propagate
     for (const mapping of (lidPnMappings || [])) {
       storeLidMapping(mapping.lid, mapping.pn)

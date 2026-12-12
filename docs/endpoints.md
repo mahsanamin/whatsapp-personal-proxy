@@ -61,7 +61,7 @@ so the CLI can route a send without a wasted round trip.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/auth/wa/status` | none | `{ status, qr, qr_age }`. `qr` is a base64 PNG, nulled once stale (>25s) |
+| `GET` | `/api/auth/wa/status` | none | `{ status, linked, qr, qr_age }`. `qr` is a base64 PNG, nulled once stale (>25s). A console session also gets `sync`: history sync totals `{ active, chats, contacts, messages, chunks, progress, started_at, last_chunk_at }`, or `null` before any sync |
 | `GET` | `/api/auth/wa/qr` | none | SSE stream of QR codes, ends on `connected` |
 | `POST` | `/api/auth/wa/refresh-qr` | session | Reset retries and generate a fresh QR |
 | `POST` | `/api/auth/wa/reconnect` | session | Reconnect without clearing the session |

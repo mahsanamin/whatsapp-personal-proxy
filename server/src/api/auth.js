@@ -85,7 +85,7 @@ export default async function authRoutes(fastify) {
     return { ok: true }
   })
 
-  fastify.get('/auth/wa/status', async () => {
+  fastify.get('/auth/wa/status', async (request) => {
     const eventBus = fastify.eventBus
     const qrAge = eventBus.qrTimestamp ? Math.floor((Date.now() - eventBus.qrTimestamp) / 1000) : null
     // QR codes expire after ~20s on WhatsApp servers — mark stale ones
@@ -98,6 +98,9 @@ export default async function authRoutes(fastify) {
       linked: isLinked(),
       qr: qrFresh ? eventBus.lastQr : null,
       qr_age: qrAge,
+      // This route is public so the QR page works before login. Sync totals
+      // describe the account, so only a console session gets them.
+      ...(request.session?.authenticated ? { sync: eventBus.historySync?.snapshot() ?? null } : {}),
     }
   })
 
