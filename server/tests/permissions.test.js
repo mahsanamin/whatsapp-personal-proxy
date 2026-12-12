@@ -51,8 +51,7 @@ test('personal sends include the linked account and keep their route contract', 
 })
 
 test('the unrestricted send route is reachable only by the console', () => {
-  const src = read('../src/index.js')
-  const route = src.slice(src.indexOf("fastify.post('/send'"), src.indexOf("fastify.post('/send'") + 400)
+  const route = read('../src/api/consoleSend.js')
   assert.ok(
     route.includes('requireSession'),
     '/send bypasses every allow list, so it must never be reachable with a Bearer token',

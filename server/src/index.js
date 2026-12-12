@@ -14,9 +14,9 @@ import { requireSession } from './middleware/session.js'
 import { createWAClient, startConnectionSupervisor } from './wa/client.js'
 import { connectionHealth } from './util/connectionSupervisor.js'
 import { createHistorySyncTracker } from './util/historySync.js'
-import { sendMessage } from './wa/send.js'
 
 // Route imports
+import consoleSendRoutes from './api/consoleSend.js'
 import authRoutes from './api/auth.js'
 import tokenRoutes from './api/tokens.js'
 import personalRoutes from './api/personal.js'
@@ -119,6 +119,7 @@ fastify.get('/health', async () => ({
 // Register routes
 await fastify.register(authRoutes)
 await fastify.register(tokenRoutes)
+await fastify.register(consoleSendRoutes)
 await fastify.register(personalRoutes)
 await fastify.register(othersRoutes)
 await fastify.register(groupsRoutes)
@@ -204,23 +205,6 @@ fastify.post('/admin/resolve-contacts', {
     lid_mappings: backfilled.mappings,
     app_state_error: appStateError,
   }
-})
-
-// General send — for web UI session (sends to any JID directly)
-fastify.post('/send', {
-  preHandler: requireSession,
-}, async (request, reply) => {
-  const { jid, message } = request.body || {}
-  if (!jid || !message) {
-    return reply.code(400).send({ error: 'Fields "jid" and "message" required', code: 'BAD_INPUT' })
-  }
-  const { ensureConnected } = await import('./wa/client.js')
-  const sock = ensureConnected()
-  if (!sock) {
-    return reply.code(503).send({ error: 'WhatsApp not connected', code: 'WA_DISCONNECTED' })
-  }
-  const result = await sendMessage(sock, jid, { text: message })
-  return { ok: true, messageId: result.key.id }
 })
 
 // LLM summary stub — deferred to Phase 2

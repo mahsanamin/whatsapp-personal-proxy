@@ -6,6 +6,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "postinstall": "node compat/baileys-6.7.24/install.js",
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test": "node --test tests/*.test.js"
@@ -17,7 +18,7 @@
     "@fastify/rate-limit": "^10.3.0",
     "@fastify/session": "^11.2.1",
     "@fastify/websocket": "^11.3.7",
-    "@whiskeysockets/baileys": "~6.7.24",
+    "@whiskeysockets/baileys": "6.7.24",
     "better-sqlite3": "^11.0.0",
     "nanoid": "^5.0.0",
     "pino": "^9.0.0",

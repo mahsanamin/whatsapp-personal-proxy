@@ -7,10 +7,12 @@ RUN apk add --no-cache python3 make g++ curl ffmpeg
 
 FROM base AS deps
 COPY server/package.json server/package-lock.json* ./
+COPY server/compat ./compat
 RUN npm ci --omit=dev
 
 FROM base AS dev
 COPY server/package.json server/package-lock.json* ./
+COPY server/compat ./compat
 RUN npm ci
 COPY server/src ./src
 COPY wpp ./wpp

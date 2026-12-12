@@ -65,7 +65,7 @@ test('a failed send still flushes and still throws', async () => {
 
 test('every server send goes through the shared helper', () => {
   const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
-  for (const file of ['../src/index.js', '../src/api/sendText.js', '../src/api/media.js', '../src/api/actions.js']) {
+  for (const file of ['../src/api/consoleSend.js', '../src/api/sendText.js', '../src/api/media.js', '../src/api/actions.js']) {
     assert.ok(!read(file).includes('sock.sendMessage('), `${file} calls sock.sendMessage directly and skips the flush`)
   }
 })
