@@ -29,6 +29,9 @@ function timeAgo(ts) {
 // re-rendering the list does not ask again. Expires so a picture that was
 // missing only because WhatsApp was reconnecting turns up later.
 const PICTURE_RETRY_MS = 10 * 60 * 1000
+
+// How often websocket events may refetch the chat list.
+const CHANNEL_RELOAD_MS = 1000
 const pictureMisses = new Map()
 
 function hasPicture(jid) {
@@ -507,6 +510,8 @@ export default function Workspace({ onLogout }) {
   const [sendError, setSendError] = useState(null)
   const [syncStats, setSyncStats] = useState({ channels: 0, messages: 0 })
   const [initialLoad, setInitialLoad] = useState(true)
+  // History sync totals from the server, present only while one has happened.
+  const [sync, setSync] = useState(null)
   const messagesEndRef = useRef(null)
   const messagePaneRef = useRef(null)
   const [olderState, setOlderState] = useState({ loading: false, exhausted: false })
@@ -527,16 +532,31 @@ export default function Workspace({ onLogout }) {
     [activeJid, openChannel],
   )
 
+  // Right after linking, WhatsApp's history sync makes the server send one
+  // channel.update per chat, thousands in a burst. Refetching the whole chat
+  // list for each one froze the page, so events only ask for a reload, and at
+  // most one runs per window. A trailing reload still picks up the last event.
+  const loadChannelsRef = useRef(null)
+  const channelReloadTimer = useRef(null)
+  const requestChannelReload = useCallback(() => {
+    if (channelReloadTimer.current) return
+    channelReloadTimer.current = setTimeout(() => {
+      channelReloadTimer.current = null
+      loadChannelsRef.current?.()
+    }, CHANNEL_RELOAD_MS)
+  }, [])
+  useEffect(() => () => clearTimeout(channelReloadTimer.current), [])
+
   const { connected } = useWebSocket({
     onMessage: (data) => {
       if (activeJids.has(data.jid) || (data.canonical_jid && data.canonical_jid === activeJid)) {
         // The chat is also refetched on open, so guard against a double insert.
         setMessages(prev => prev.some(m => m.id === data.id) ? prev : [...prev, data])
       }
-      loadChannels()
+      requestChannelReload()
     },
     onStatus: (data) => setWaStatus(data.status),
-    onChannelUpdate: () => loadChannels(),
+    onChannelUpdate: requestChannelReload,
     onReconnect: () => {
       loadChannels()
       api('/auth/wa/status').then(data => setWaStatus(data.status)).catch(() => {})
@@ -573,6 +593,7 @@ export default function Workspace({ onLogout }) {
       })
       .catch(() => {})
   }, [activeTab, search])
+  loadChannelsRef.current = loadChannels
 
   const loadTabs = () => api('/tabs').then(setTabs).catch(() => {})
 
@@ -580,6 +601,7 @@ export default function Workspace({ onLogout }) {
     api('/auth/wa/status').then(data => {
       setWaStatus(data.status)
       setWaLinked(Boolean(data.linked))
+      setSync(data.sync ?? null)
       // No account paired yet — there is nothing to sync, so send the user to
       // scan a QR. An unlinked server sits in `connecting` while it emits QR
       // codes, so checking the status alone would strand them on a sync screen
@@ -597,6 +619,22 @@ export default function Workspace({ onLogout }) {
     const interval = setInterval(loadChannels, 5000)
     return () => clearInterval(interval)
   }, [loadChannels])
+
+  // A fresh link has no chats until the first history chunk lands, so an empty
+  // list counts as syncing too, until the 30s initial-load timeout gives up.
+  const syncing = waLinked && (Boolean(sync?.active) || (initialLoad && channels.length === 0))
+  const syncProgress = typeof sync?.progress === 'number' ? sync.progress : null
+
+  // The server does not push sync totals, so ask while a sync is running.
+  useEffect(() => {
+    if (!syncing) return
+    const interval = setInterval(() => {
+      api('/auth/wa/status')
+        .then(data => { setWaStatus(data.status); setSync(data.sync ?? null) })
+        .catch(() => {})
+    }, 2000)
+    return () => clearInterval(interval)
+  }, [syncing])
 
   const PAGE_SIZE = 50
 
@@ -917,8 +955,10 @@ export default function Workspace({ onLogout }) {
           )}
           {waStatus === 'open' && (
             <div className="flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-accent" />
-              <span className="text-neutral-500 text-[11px]">Connected</span>
+              <span className={`w-1.5 h-1.5 rounded-full bg-accent ${syncing ? 'animate-pulse' : ''}`} />
+              <span className="text-neutral-500 text-[11px]">
+                {syncing ? `Connected, syncing history${syncProgress !== null ? ` ${syncProgress}%` : '...'}` : 'Connected'}
+              </span>
             </div>
           )}
         </div>
@@ -1182,7 +1222,7 @@ export default function Workspace({ onLogout }) {
             </>
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center gap-4">
-              {initialLoad && waStatus !== 'open' && waLinked ? (
+              {syncing ? (
                 <>
                   {/* Sync progress screen */}
                   <div className="w-16 h-16 rounded-2xl bg-accent/10 flex items-center justify-center">
@@ -1192,8 +1232,14 @@ export default function Workspace({ onLogout }) {
                     </svg>
                   </div>
                   <div className="text-center">
-                    <p className="text-neutral-300 text-sm font-medium mb-1">Syncing your WhatsApp</p>
-                    <p className="text-neutral-500 text-xs">This takes 1-2 minutes on first connect</p>
+                    <p className="text-neutral-300 text-sm font-medium mb-1">
+                      {sync?.active ? 'Syncing your chats...'
+                        : waStatus === 'open' ? 'Loading your chats...'
+                        : 'Connecting to WhatsApp...'}
+                    </p>
+                    <p className="text-neutral-500 text-xs">
+                      The first sync after linking can take a few minutes. Chats appear on the left as they arrive.
+                    </p>
                   </div>
                   <div className="flex gap-6 mt-2">
                     <div className="text-center">
@@ -1201,13 +1247,24 @@ export default function Workspace({ onLogout }) {
                       <p className="text-neutral-600 text-[11px]">Chats</p>
                     </div>
                     <div className="text-center">
-                      <p className="text-accent text-lg font-semibold font-mono">{syncStats.messages}</p>
-                      <p className="text-neutral-600 text-[11px]">With messages</p>
+                      <p className="text-accent text-lg font-semibold font-mono">{sync?.messages ?? 0}</p>
+                      <p className="text-neutral-600 text-[11px]">Messages received</p>
+                    </div>
+                    <div className="text-center">
+                      <p className="text-accent text-lg font-semibold font-mono">{sync?.contacts ?? 0}</p>
+                      <p className="text-neutral-600 text-[11px]">Contacts</p>
                     </div>
                   </div>
                   <div className="w-48 h-1 bg-neutral-800 rounded-full mt-2 overflow-hidden">
-                    <div className="h-full bg-accent/50 rounded-full animate-pulse" style={{ width: '60%' }} />
+                    {syncProgress !== null ? (
+                      <div className="h-full bg-accent/70 rounded-full transition-all duration-500" style={{ width: `${syncProgress}%` }} />
+                    ) : (
+                      <div className="h-full bg-accent/50 rounded-full animate-pulse" style={{ width: '60%' }} />
+                    )}
                   </div>
+                  {syncProgress !== null && (
+                    <p className="text-neutral-600 text-[11px]">{syncProgress}% of history</p>
+                  )}
                 </>
               ) : initialLoad ? (
                 <>

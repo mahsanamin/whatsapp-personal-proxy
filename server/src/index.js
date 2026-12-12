@@ -12,6 +12,7 @@ import { DEFAULT_SESSION_MS } from './util/remember.js'
 import { repairMessageTimestamps, repairUnknownMessages } from './db/repair.js'
 import { requireSession } from './middleware/session.js'
 import { createWAClient } from './wa/client.js'
+import { createHistorySyncTracker } from './util/historySync.js'
 import { sendMessage } from './wa/send.js'
 
 // Route imports
@@ -61,6 +62,7 @@ repairUnknownMessages()
 const eventBus = new EventEmitter()
 eventBus.waStatus = 'close'
 eventBus.lastQr = null
+eventBus.historySync = createHistorySyncTracker()
 fastify.decorate('eventBus', eventBus)
 fastify.decorate('requireSession', requireSession)
 
