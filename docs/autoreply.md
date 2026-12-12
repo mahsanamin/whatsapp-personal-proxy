@@ -212,8 +212,23 @@ nothing was sent. `<why>` is one of `not_configured`, `timeout`, `network`, `htt
 `bad_json`, `no_content`, `empty` or `too_long`. A reply the privacy guard refused is
 logged as `llm_blocked:<kind>` whether or not a fallback was sent (see the next section).
 
+For a follow-up question, the model can use earlier turns and its own sent replies in
+this DM. Set `context_messages` to zero to send only the incoming turn. Your rule's
+instructions still determine what it may answer.
+
+When only the minimum gap prevents an LLM reply, WPP waits until the gap ends. Other
+chats can receive replies during that wait. Several eligible messages in one DM share
+one pending reply to the newest turn. Earlier turns appear within the configured
+history limit. The decision log marks superseded turns as `coalesced`.
+
+WPP keeps pending turns in memory for up to 128 chats. Additional chats at capacity
+get `pending_limit`. Restarting discards pending turns, and claimed messages stay
+deduplicated. WPP checks freshness, rule eligibility and limits before generation and
+again before sending. Stopping auto-reply, changing the active rule set, losing the
+connection or replying by hand cancels the outstanding live reply.
+
 A model reply passes the same gates and limits as any other reply and counts as one
-send, logged at the time it was ready rather than when the message arrived. If you write
+send, logged when the send completes. If you write
 in the chat by hand while the model is working, the reply is dropped
 (`manual_reply_pause`). In `dry_run` the model is called too, so the log shows what would
 have been sent. Replies are handled one at a time, so a slow gateway delays other

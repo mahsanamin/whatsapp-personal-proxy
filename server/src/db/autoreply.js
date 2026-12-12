@@ -29,11 +29,20 @@ export function isEnabled() {
   }
 }
 
+// Pending turns belong to this activation, even if the owner stops and
+// reactivates the identical template within the same SQLite timestamp.
+let activation = 0
+export function activeRevision() {
+  return activation
+}
+
 export function setEnabled(enabled) {
+  const changed = isEnabled() !== enabled
   db.prepare(`
     INSERT INTO autoreply_settings (key, value) VALUES ('enabled', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(enabled ? '1' : '0')
+  if (changed) activation += 1
 }
 
 // ─── Server limits ───────────────────────────────────────────────────
@@ -116,15 +125,21 @@ export function updateRuleSet(id, templateText, ruleSet) {
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).run(ruleSet.name, ruleSet.version, ruleSet.description, templateText, id)
-  return result.changes ? getRuleSet(id) : null
+  const row = result.changes ? getRuleSet(id) : null
+  if (row?.active) activation += 1
+  return row
 }
 
 export function deleteRuleSet(id) {
-  return db.prepare('DELETE FROM autoreply_rulesets WHERE id = ?').run(id).changes > 0
+  const active = getRuleSet(id)?.active
+  const deleted = db.prepare('DELETE FROM autoreply_rulesets WHERE id = ?').run(id).changes > 0
+  if (deleted && active) activation += 1
+  return deleted
 }
 
 /** Only one rule set is active at a time; activating one deactivates the rest. */
 export const setRuleSetState = db.transaction((id, { mode, active }) => {
+  const previous = getRuleSet(id)
   if (active === true) {
     db.prepare('UPDATE autoreply_rulesets SET active = 0 WHERE id != ?').run(id)
   }
@@ -136,6 +151,7 @@ export const setRuleSetState = db.transaction((id, { mode, active }) => {
     db.prepare(`UPDATE autoreply_rulesets SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
       .run(...values, id)
   }
+  if (sets.length && (previous?.active || active === true)) activation += 1
   return getRuleSet(id)
 })
 
@@ -241,11 +257,19 @@ export function isBotReply(messageId) {
  */
 export function recentMessages({ chatAliases, excludeId, limit }) {
   if (!chatAliases.length || limit <= 0) return []
+  // A bot reply to the preceding turn may have finished while this incoming
+  // message was queued. Include it, but never include a later incoming turn.
+  const before = excludeId ? `AND (
+    (timestamp, rowid) < (SELECT timestamp, rowid FROM messages WHERE id = ?)
+    OR (is_from_me = 1 AND EXISTS (
+      SELECT 1 FROM autoreply_decisions d WHERE d.reply_message_id = messages.id AND d.action = 'sent'
+    ))
+  )` : ''
   const rows = db.prepare(`
     SELECT id, body, type, is_from_me FROM messages
-    WHERE jid IN (${placeholders(chatAliases)}) AND id != ?
-    ORDER BY timestamp DESC LIMIT ?
-  `).all(...chatAliases, excludeId || '', limit)
+    WHERE jid IN (${placeholders(chatAliases)}) ${before}
+    ORDER BY timestamp DESC, rowid DESC LIMIT ?
+  `).all(...chatAliases, ...(excludeId ? [excludeId] : []), limit)
   const own = rows.filter(r => r.is_from_me).map(r => r.id)
   const bot = new Set(own.length
     ? db.prepare(`SELECT reply_message_id AS id FROM autoreply_decisions WHERE reply_message_id IN (${placeholders(own)})`).all(...own).map(r => r.id)
@@ -290,12 +314,18 @@ export function savedNamesFor(aliases) {
 }
 
 /** Ids of the owner's messages in a chat (all its aliases) sent after a time. */
-export function ownMessageIdsSince({ chatAliases, sinceMs }) {
+export function ownMessageIdsSince({ chatAliases, sinceMs, afterMessageId = null, maxAgeSeconds = 0 }) {
   if (!chatAliases.length) return []
+  // WhatsApp timestamps have second precision and may lag local receipt.
+  // An owner message stored after this turn also counts if it is recent.
+  const since = new Date(sinceMs).toISOString()
+  const cutoff = new Date(sinceMs - maxAgeSeconds * 1000).toISOString()
+  const afterArrival = afterMessageId ? 'OR rowid > (SELECT rowid FROM messages WHERE id = ?)' : ''
   return db.prepare(`
     SELECT id FROM messages
-    WHERE jid IN (${placeholders(chatAliases)}) AND is_from_me = 1 AND timestamp > ?
-  `).all(...chatAliases, new Date(sinceMs).toISOString()).map(r => r.id)
+    WHERE jid IN (${placeholders(chatAliases)}) AND is_from_me = 1 AND timestamp >= ?
+      AND (timestamp > ? ${afterArrival})
+  `).all(...chatAliases, cutoff, since, ...(afterMessageId ? [afterMessageId] : [])).map(r => r.id)
 }
 
 /** Incoming messages from one sender in one chat since a time, for flood detection. */
@@ -421,7 +451,7 @@ export function loadReplyStats({ aliases, rulesetId, action, nowMs, conversation
  * read without changing anything. The engine saves `contactUpdate` afterwards;
  * the test endpoint does not.
  */
-export function contactSnapshot({ ruleSet, rulesetId, chatJid, senderJid, text, action, nowMs }) {
+export function contactSnapshot({ ruleSet, rulesetId, chatJid, senderJid, text, action, nowMs, alreadyIngested = false }) {
   const options = ruleSet.options
   const aliases = expandJids(chatJid)
   const contactKey = canonicalJid(chatJid)
@@ -432,14 +462,14 @@ export function contactSnapshot({ ruleSet, rulesetId, chatJid, senderJid, text, 
   const senderKeys = inGroup ? senderAliases.map(alias => senderKey(chatJid, alias)) : []
   const sender = inGroup ? loadContact(senderKeys) : null
 
-  const start = conversationStart({
+  const start = alreadyIngested ? contact.conversation_started_at : conversationStart({
     previousStart: contact.conversation_started_at,
     lastIncomingAt: contact.last_incoming_at,
     lastManualReplyAt: contact.last_manual_at,
     nowMs,
     gapMinutes: options.conversation.gap_minutes,
   })
-  const loop = nextLoopStreak({
+  const loop = alreadyIngested ? { streak: contact.loop_streak, checkedSentAt: contact.loop_checked_sent_at } : nextLoopStreak({
     previousStreak: contact.loop_streak,
     lastSentAt: contact.last_sent_at,
     checkedSentAt: contact.loop_checked_sent_at,

@@ -1114,8 +1114,8 @@ export function decide({ ruleSet, message, nowMs, stats = {}, limits }) {
   const caps = effectiveLimits(options, limits, rule)
 
   // Limits that apply to any reply, the handoff included.
-  const sharedLimit = () => {
-    if (stats.lastReplyAt && nowMs - stats.lastReplyAt < caps.minGapMs) return 'min_gap'
+  const sharedLimit = (checkGap = true) => {
+    if (checkGap && stats.lastReplyAt && nowMs - stats.lastReplyAt < caps.minGapMs) return 'min_gap'
     if ((stats.contactRepliesLastHour || 0) >= caps.perContactHour) return 'contact_hourly_limit'
     if ((stats.contactRepliesLastDay || 0) >= caps.perContactDay) return 'contact_daily_limit'
     if ((stats.globalRepliesLastHour || 0) >= caps.perHour) return 'global_hourly_limit'
@@ -1152,7 +1152,13 @@ export function decide({ ruleSet, message, nowMs, stats = {}, limits }) {
   }
 
   const limited = sharedLimit()
-  if (limited) return skip(limited, rule)
+  if (limited) {
+    const decision = skip(limited, rule)
+    if (limited === 'min_gap' && rule.response.type === 'llm' && !sharedLimit(false)) {
+      decision.retryAt = stats.lastReplyAt + caps.minGapMs
+    }
+    return decision
+  }
 
   if (rule.response.type === 'llm') {
     // The text is written after every limit has passed, by the caller, which

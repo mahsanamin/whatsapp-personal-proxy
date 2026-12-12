@@ -3,14 +3,14 @@ import pino from 'pino'
 import { config } from '../config.js'
 import { expandJids, canonicalJid, savedContactName } from '../db/lidmap.js'
 import {
-  isEnabled, loadActiveRuleSet, isAllowlisted, claimMessage, recordManualReply,
+  activeRevision, isEnabled, loadActiveRuleSet, isAllowlisted, claimMessage, recordManualReply,
   isBotReply, logDecision, contactSnapshot, saveContact, prune, getServerLimits,
   recordDecryptFailure, wasDecryptFailure, pruneDecryptFailures, recentMessages, ownMessageIdsSince,
   savedNameTokens, savedNamesFor,
 } from '../db/autoreply.js'
 import { decide, liveMessageRefusal, answerRefusal, isDecryptFailure, isManualReply, scopeRefusal } from '../util/autoreply.js'
 import { writeLlmReply } from '../util/autoreplyLlm.js'
-import { ensureConnected, isOwnJid, recordSentMessage, toNumber, unwrapMessage } from './client.js'
+import { ensureConnected, getOpenSocket, isOwnJid, recordSentMessage, toNumber, unwrapMessage } from './client.js'
 import { sendMessage } from './send.js'
 
 const logger = pino({ level: config.waLogLevel })
@@ -92,124 +92,200 @@ export async function writeGeneratedReply({ decision, ruleSet, message, chatAlia
   return result
 }
 
-// One message at a time, so a burst from one chat cannot read the limits
-// before the first reply has been logged and answer several times.
-let queue = Promise.resolve()
+// Timers never occupy the decision queue. The queue serializes decisions and
+// sends so the next turn sees the reply counts committed by the previous one.
+export function createAutoReplyEngine({ liveSocket = () => getOpenSocket() } = {}) {
+  let queue = Promise.resolve()
+  const pending = new Map()
 
-/**
- * Called by ingestion for every stored message. Never throws and never delays
- * ingestion: the work runs later, on a queue.
- */
-export function onMessageIngested(raw, normalized, upsertType) {
-  const receivedAtMs = Date.now()
-  setImmediate(() => {
-    queue = queue
-      .then(() => handle(raw, normalized, upsertType, receivedAtMs))
-      .catch(err => logger.warn({ err: err?.message, id: normalized?.id }, 'auto-reply failed'))
-  })
+  function enqueue(work) {
+    queue = queue.then(work).catch(err => logger.warn({ err: err?.message }, 'auto-reply failed'))
+    return queue
+  }
+
+  function removePending(aliases, reason) {
+    for (const key of aliases) {
+      const entry = pending.get(key)
+      if (!entry) continue
+      clearTimeout(entry.timer)
+      pending.delete(key)
+      skip(entry.turn, reason)
+    }
+  }
+
+  function defer(turn, retryAt, maxAgeSeconds) {
+    if (retryAt > turn.sentAtSeconds * 1000 + maxAgeSeconds * 1000) return skip(turn, 'too_old')
+    const aliases = expandJids(turn.chatJid)
+    removePending(aliases, 'coalesced')
+    if (pending.size >= 128) return skip(turn, 'pending_limit')
+    const key = canonicalJid(aliases[0])
+    const entry = { turn }
+    pending.set(key, entry)
+    entry.timer = setTimeout(() => enqueue(() => {
+      if (pending.get(key) !== entry) return
+      pending.delete(key)
+      return runLlm(turn)
+    }), Math.max(0, retryAt - Date.now()))
+    entry.timer.unref?.()
+  }
+
+  function skip(turn, reason) {
+    logDecision({ ...turn.base, at: Date.now(), action: 'skipped', reason })
+  }
+
+  function checkTurn(turn, initial) {
+    const { row, chatJid } = turn
+    const refused = preSendRefusal(row, chatJid)
+    if (refused) return { reason: refused }
+    if (activeRevision() !== turn.revision) return { reason: 'ruleset_changed' }
+    if (row.mode === 'live' && (!turn.socket || turn.socket !== liveSocket())) return { reason: 'wa_disconnected' }
+    const aliases = expandJids(chatJid)
+    const nowMs = Date.now()
+    const { limits } = getServerLimits()
+    if (nowMs - turn.sentAtSeconds * 1000 > limits.maxAgeSeconds * 1000) return { reason: 'too_old' }
+    if (ownerWroteSince(aliases, turn, limits.maxAgeSeconds)) return { reason: 'manual_reply_pause' }
+    if (initial) return initial
+    if (wasDecryptFailure(turn.base.message_id)) return { reason: 'redelivered' }
+    const message = { type: turn.type, text: turn.text, chatAliases: aliases, ...senderIdentity(turn.senderJid) }
+    const { stats } = contactSnapshot({
+      ruleSet: turn.ruleSet, rulesetId: row.id, chatJid, senderJid: turn.senderJid, text: turn.text,
+      action: row.mode === 'live' ? 'sent' : 'dry_run', nowMs, alreadyIngested: true,
+    })
+    const decision = decide({ ruleSet: turn.ruleSet, message, nowMs, stats, limits })
+    if (decision.rule?.id !== turn.base.rule_id || !decision.generate) {
+      if (decision.retryAt && decision.rule.id === turn.base.rule_id) return { retryAt: decision.retryAt, limits }
+      return { reason: decision.reason || decision.mute?.reason || 'rule_changed' }
+    }
+    return { decision, message, nowMs }
+  }
+
+  async function runLlm(turn, initial) {
+    const check = checkTurn(turn, initial)
+    if (check.reason) return skip(turn, check.reason)
+    if (check.retryAt) return defer(turn, check.retryAt, check.limits.maxAgeSeconds)
+    const { decision, message, nowMs } = check
+    removePending(message.chatAliases, 'coalesced')
+    const written = await writeGeneratedReply({
+      decision, ruleSet: turn.ruleSet, message, chatAliases: message.chatAliases, messageId: turn.base.message_id, nowMs,
+    })
+    if (!written.text) return skip(turn, written.reason)
+    const latest = checkTurn(turn)
+    if (latest.reason) return skip(turn, latest.reason)
+    if (latest.retryAt) return defer(turn, latest.retryAt, latest.limits.maxAgeSeconds)
+    if (message.chatAliases.some(jid => !latest.message.chatAliases.includes(jid))) return skip(turn, 'scope:aliases_changed')
+    if (latest.decision.generate.status !== decision.generate.status || latest.message.senderName !== message.senderName) {
+      return skip(turn, 'context_changed')
+    }
+    return deliver(turn.row, turn.chatJid, { ...turn.base, at: Date.now() }, written, turn.socket)
+  }
+
+  function onMessageIngested(raw, normalized, upsertType) {
+    const receivedAtMs = Date.now()
+    const revision = activeRevision()
+    const socket = liveSocket()
+    return enqueue(() => handle(raw, normalized, upsertType, receivedAtMs, revision, socket))
+  }
+
+  async function handle(raw, normalized, upsertType, receivedAtMs, revision, socket) {
+    const nowMs = Date.now()
+    const sentAtSeconds = toNumber(raw?.messageTimestamp)
+    // Read per message, so a limit changed in the console applies without a restart.
+    const { limits } = getServerLimits()
+    const { maxAgeSeconds } = limits
+
+    if (normalized?.is_from_me) {
+      // Cheap test first: history replays thousands of own messages on a reconnect.
+      if (!isManualReply({ message: normalized, sentAtSeconds, nowMs, maxAgeSeconds, isBotMessage: false })) return
+      const id = normalized.id
+      if (botMessageIds.has(id) || isBotReply(id)) return
+      removePending(expandJids(normalized.jid), 'manual_reply_pause')
+      recordManualReply(canonicalJid(normalized.jid), nowMs)
+      return
+    }
+
+    if (!isEnabled()) return
+    if (liveMessageRefusal({ upsertType, message: normalized, raw })) return
+
+    const active = loadActiveRuleSet()
+    if (!active?.ruleSet) return
+    const { row, ruleSet } = active
+
+    if (!claimMessage(normalized.id, nowMs)) return
+    prune(nowMs)
+
+    const chatJid = normalized.jid
+    const aliases = expandJids(chatJid)
+    const outOfScope = scopeRefusal(ruleSet.scope, {
+      chatJid, aliases, allowlisted: isAllowlisted(aliases), isOwn: isOwnJid(chatJid),
+    })
+    if (outOfScope === 'blocklisted') {
+      logDecision({ at: nowMs, chat_jid: chatJid, message_id: normalized.id, ruleset_id: row.id, ruleset_name: row.name, action: 'skipped', reason: 'blocklisted' })
+      return
+    }
+    // Other out-of-scope chats are not logged: that would record every message
+    // from everyone.
+    if (outOfScope) return
+
+    // Every condition for a clear, live message, checked before any rule.
+    const refused = answerRefusal({
+      message: normalized,
+      content: unwrapMessage(raw?.message),
+      redelivered: wasDecryptFailure(normalized.id),
+      sentAtSeconds, receivedAtMs, nowMs, maxAgeSeconds,
+    })
+    if (refused) {
+      logDecision({ at: nowMs, chat_jid: chatJid, message_id: normalized.id, ruleset_id: row.id, ruleset_name: row.name, action: 'skipped', reason: refused })
+      return
+    }
+
+    const action = row.mode === 'live' ? 'sent' : 'dry_run'
+    const sender = senderIdentity(normalized.from_jid)
+    const snapshot = contactSnapshot({
+      ruleSet, rulesetId: row.id, chatJid, senderJid: normalized.from_jid, text: normalized.body, action, nowMs,
+    })
+    saveContact(snapshot.contactKey, snapshot.contactUpdate, nowMs)
+
+    const message = { type: normalized.type, text: normalized.body, chatAliases: aliases, ...sender }
+    const decision = decide({
+      ruleSet,
+      message,
+      nowMs,
+      stats: snapshot.stats,
+      limits,
+    })
+
+    const base = {
+      at: nowMs, chat_jid: chatJid, message_id: normalized.id,
+      ruleset_id: row.id, ruleset_name: row.name, rule_id: decision.rule?.id ?? null,
+      text_hash: snapshot.textHash,
+    }
+
+    if (decision.action === 'mute') {
+      const { target, minutes, reason } = decision.mute
+      const key = target === 'sender' ? snapshot.floodKey : snapshot.contactKey
+      saveContact(key, { muted_until: nowMs + minutes * 60_000, mute_reason: reason, ...(reason === 'loop' ? { loop_streak: 0 } : {}) }, nowMs)
+      logDecision({ ...base, action: 'skipped', reason })
+      return
+    }
+    if (decision.retryAt || decision.generate) {
+      // Keep only the fields used to decide this turn, never raw media or its keys.
+      const turn = { row, ruleSet, chatJid, senderJid: normalized.from_jid, text: normalized.body, type: normalized.type,
+        receivedAtMs, sentAtSeconds, revision, socket, base }
+      const initial = decision.retryAt ? { retryAt: decision.retryAt, limits } : { decision, message, nowMs }
+      return runLlm(turn, initial)
+    }
+    if (decision.action === 'skip') {
+      logDecision({ ...base, action: 'skipped', reason: decision.reason })
+      return
+    }
+    return deliver(row, chatJid, base, decision)
+  }
+  return { onMessageIngested, idle: () => queue }
 }
 
-async function handle(raw, normalized, upsertType, receivedAtMs) {
-  const nowMs = Date.now()
-  const sentAtSeconds = toNumber(raw?.messageTimestamp)
-  // Read per message, so a limit changed in the console applies without a restart.
-  const { limits } = getServerLimits()
-  const { maxAgeSeconds } = limits
+export const { onMessageIngested } = createAutoReplyEngine()
 
-  if (normalized?.is_from_me) {
-    // Cheap test first: history replays thousands of own messages on a reconnect.
-    if (!isManualReply({ message: normalized, sentAtSeconds, nowMs, maxAgeSeconds, isBotMessage: false })) return
-    const id = normalized.id
-    if (botMessageIds.has(id) || isBotReply(id)) return
-    recordManualReply(canonicalJid(normalized.jid), nowMs)
-    return
-  }
-
-  if (!isEnabled()) return
-  if (liveMessageRefusal({ upsertType, message: normalized, raw })) return
-
-  const active = loadActiveRuleSet()
-  if (!active?.ruleSet) return
-  const { row, ruleSet } = active
-
-  if (!claimMessage(normalized.id, nowMs)) return
-  prune(nowMs)
-
-  const chatJid = normalized.jid
-  const aliases = expandJids(chatJid)
-  const outOfScope = scopeRefusal(ruleSet.scope, {
-    chatJid, aliases, allowlisted: isAllowlisted(aliases), isOwn: isOwnJid(chatJid),
-  })
-  if (outOfScope === 'blocklisted') {
-    logDecision({ at: nowMs, chat_jid: chatJid, message_id: normalized.id, ruleset_id: row.id, ruleset_name: row.name, action: 'skipped', reason: 'blocklisted' })
-    return
-  }
-  // Other out-of-scope chats are not logged: that would record every message
-  // from everyone.
-  if (outOfScope) return
-
-  // Every condition for a clear, live message, checked before any rule.
-  const refused = answerRefusal({
-    message: normalized,
-    content: unwrapMessage(raw?.message),
-    redelivered: wasDecryptFailure(normalized.id),
-    sentAtSeconds, receivedAtMs, nowMs, maxAgeSeconds,
-  })
-  if (refused) {
-    logDecision({ at: nowMs, chat_jid: chatJid, message_id: normalized.id, ruleset_id: row.id, ruleset_name: row.name, action: 'skipped', reason: refused })
-    return
-  }
-
-  const action = row.mode === 'live' ? 'sent' : 'dry_run'
-  const sender = senderIdentity(normalized.from_jid)
-  const snapshot = contactSnapshot({
-    ruleSet, rulesetId: row.id, chatJid, senderJid: normalized.from_jid, text: normalized.body, action, nowMs,
-  })
-  saveContact(snapshot.contactKey, snapshot.contactUpdate, nowMs)
-
-  const message = { type: normalized.type, text: normalized.body, chatAliases: aliases, ...sender }
-  const decision = decide({
-    ruleSet,
-    message,
-    nowMs,
-    stats: snapshot.stats,
-    limits,
-  })
-
-  const base = {
-    at: nowMs, chat_jid: chatJid, message_id: normalized.id,
-    ruleset_id: row.id, ruleset_name: row.name, rule_id: decision.rule?.id ?? null,
-    text_hash: snapshot.textHash,
-  }
-
-  if (decision.action === 'mute') {
-    const { target, minutes, reason } = decision.mute
-    const key = target === 'sender' ? snapshot.floodKey : snapshot.contactKey
-    saveContact(key, { muted_until: nowMs + minutes * 60_000, mute_reason: reason, ...(reason === 'loop' ? { loop_streak: 0 } : {}) }, nowMs)
-    logDecision({ ...base, action: 'skipped', reason })
-    return
-  }
-  if (decision.action === 'skip') {
-    logDecision({ ...base, action: 'skipped', reason: decision.reason })
-    return
-  }
-  if (decision.generate) {
-    // Dry runs write the text too, so the log shows what live would send.
-    const written = await writeGeneratedReply({ decision, ruleSet, message, chatAliases: aliases, messageId: normalized.id, nowMs })
-    if (!written.text) {
-      logDecision({ ...base, action: 'skipped', reason: written.reason })
-      return
-    }
-    decision.text = written.text
-    decision.reason = written.reason
-    // The model took a while. Limits read "at", so log the time of the send,
-    // and if the owner wrote here by hand meanwhile, they have taken over.
-    base.at = Date.now()
-    if (ownerWroteSince(aliases, receivedAtMs)) {
-      logDecision({ ...base, action: 'skipped', reason: 'manual_reply_pause', reply_text: decision.text })
-      return
-    }
-  }
+async function deliver(row, chatJid, base, decision, liveSocket) {
   if (row.mode !== 'live') {
     logDecision({ ...base, action: 'dry_run', reason: decision.reason, reply_text: decision.text })
     return
@@ -221,20 +297,21 @@ async function handle(raw, normalized, upsertType, receivedAtMs) {
     return
   }
 
-  const sock = ensureConnected()
+  const sock = liveSocket || ensureConnected()
   if (!sock) {
     logDecision({ ...base, action: 'failed', reason: 'wa_disconnected', reply_text: decision.text })
     return
   }
 
   const messageId = generateMessageIDV2(sock.user?.id)
-  rememberBotMessage(messageId, nowMs)
+  rememberBotMessage(messageId, Date.now())
   try {
     const result = await sendMessage(sock, chatJid, { text: decision.text }, { messageId })
     recordSentMessage(result)
     // Only real sends feed loop detection: a dry run cannot provoke another bot.
-    saveContact(snapshot.contactKey, { last_sent_at: Date.now() }, Date.now())
-    logDecision({ ...base, action: 'sent', reason: decision.reason, reply_text: decision.text, reply_message_id: result?.key?.id || messageId })
+    const sentAt = Date.now()
+    saveContact(canonicalJid(chatJid), { last_sent_at: sentAt }, sentAt)
+    logDecision({ ...base, at: liveSocket ? sentAt : base.at, action: 'sent', reason: decision.reason, reply_text: decision.text, reply_message_id: result?.key?.id || messageId })
   } catch (err) {
     logDecision({ ...base, action: 'failed', reason: `send_failed: ${String(err?.message || err).slice(0, 200)}`, reply_text: decision.text })
   }
@@ -245,8 +322,10 @@ async function handle(raw, normalized, upsertType, receivedAtMs) {
  * owner's messages are stored at ingestion, before the queue reaches them, so
  * this sees a takeover that happened while a model reply was being written.
  */
-function ownerWroteSince(aliases, sinceMs) {
-  return ownMessageIdsSince({ chatAliases: aliases, sinceMs })
+function ownerWroteSince(aliases, turn, maxAgeSeconds) {
+  return ownMessageIdsSince({
+    chatAliases: aliases, sinceMs: turn.receivedAtMs, afterMessageId: turn.base.message_id, maxAgeSeconds,
+  })
     .some(id => !botMessageIds.has(id) && !isBotReply(id))
 }
 
@@ -259,8 +338,8 @@ function preSendRefusal(row, chatJid) {
   if (!isEnabled()) return 'disabled'
   const current = loadActiveRuleSet()
   if (!current?.ruleSet || current.row.id !== row.id) return 'ruleset_changed'
-  if (current.row.mode !== 'live') return 'not_live'
-  if (current.row.updated_at !== row.updated_at) return 'ruleset_changed'
+  if (current.row.mode !== row.mode) return 'not_live'
+  if (current.row.updated_at !== row.updated_at || current.row.template !== row.template) return 'ruleset_changed'
   const aliases = expandJids(chatJid)
   const outOfScope = scopeRefusal(current.ruleSet.scope, {
     chatJid, aliases, allowlisted: isAllowlisted(aliases), isOwn: isOwnJid(chatJid),

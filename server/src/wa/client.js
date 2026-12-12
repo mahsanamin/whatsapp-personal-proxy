@@ -35,6 +35,7 @@ let supervisorTimer = null
 let waVersion = null
 let connectWatchdog = null
 let currentSock = null
+let openSocket = null
 const connectionGate = createConnectionGate()
 let sessionDir = config.waSessionPath
 let linkedCache = null
@@ -96,6 +97,7 @@ const logger = pino({ level: config.waLogLevel })
 export async function createWAClient(sessionPath, eventBus) {
   // Supersede any earlier attempt and its pending retry, so the socket ended
   // below cannot schedule a reconnect that replaces the one created here.
+  openSocket = null
   const attempt = connectionGate.begin()
   attemptStartedAt = Date.now()
 
@@ -182,6 +184,7 @@ export async function createWAClient(sessionPath, eventBus) {
     }
 
     if (connection === 'open') {
+      openSocket = sock
       retries = 0
       linkedCache = true
       eventBus.lastQr = null
@@ -235,6 +238,7 @@ export async function createWAClient(sessionPath, eventBus) {
     }
 
     if (connection === 'close') {
+      openSocket = null
       clearTimeout(connectWatchdog)
       setStatus(eventBus, 'close')
 
@@ -756,6 +760,7 @@ function refreshLinked() {
 
 /** Delete the stored WhatsApp credentials so a fresh pairing can start. */
 export function clearSession() {
+  openSocket = null
   try {
     rmSync(sessionDir, { recursive: true, force: true })
     mkdirSync(sessionDir, { recursive: true })
@@ -781,6 +786,11 @@ export function recordSentMessage(raw) {
   } catch (_) {
     return null
   }
+}
+
+// A delayed reply belongs to the open connection that received the turn.
+export function getOpenSocket() {
+  return openSocket
 }
 
 export function getSock() {
