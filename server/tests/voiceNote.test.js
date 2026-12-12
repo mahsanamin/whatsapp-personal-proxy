@@ -49,17 +49,11 @@ test('PCM is read as signed 16-bit little-endian, even from an odd offset', () =
   assert.deepEqual([...samples], [0x10, -1])
 })
 
-test('the waveform is put back after Baileys builds the voice note', () => {
-  // Baileys overwrites any caller waveform with undefined when its optional
-  // decoder is missing, so going back to sock.sendMessage loses the waveform.
+test('voice uploads send the prepared waveform through the shared send path', () => {
   const src = read('../src/api/media.js')
-  assert.ok(src.includes('generateWAMessage('), 'voice notes must be built, not sent via sendMessage')
-  assert.ok(src.includes('audioMessage.waveform = note.waveform'), 'waveform is no longer restored')
   assert.ok(src.includes('prepareVoiceNote(buffer)'), 'voice uploads must be re-encoded')
-  assert.ok(
-    src.includes('.finally(() => sock.ev.flush())'),
-    'upsertMessage turns event buffering on and never flushes; without this, events stall',
-  )
+  assert.match(src, /ptt: true,[\s\S]*waveform: voiceNote.waveform/)
+  assert.ok(src.includes('await sendMessage(sock, jid, content, options)'))
 })
 
 test('the server image installs ffmpeg', () => {

@@ -82,7 +82,7 @@ loopback bind is unreachable from the machines that need it.
 ## Development
 
 ```bash
-./proxy dev      # foreground with hot reload via docker-compose.override.yml
+./proxy dev      # foreground with hot reload via docker-compose.dev.yml
 ./proxy logs     # tail logs
 ./proxy test     # server (node:test) + CLI (unittest)
 ./proxy cli      # print the install/connect commands for this server

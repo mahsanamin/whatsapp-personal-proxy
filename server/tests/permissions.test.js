@@ -51,7 +51,9 @@ test('personal sends include the linked account and keep their route contract', 
 })
 
 test('the unrestricted send route is reachable only by the console', () => {
-  const src = read('../src/index.js')
+  const index = read('../src/index.js')
+  assert.ok(index.includes('await fastify.register(consoleSendRoutes)'))
+  const src = read('../src/api/consoleSend.js')
   const route = src.slice(src.indexOf("fastify.post('/send'"), src.indexOf("fastify.post('/send'") + 400)
   assert.ok(
     route.includes('requireSession'),

@@ -2,15 +2,17 @@ import makeWASocket, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   Browsers,
-  fetchLatestBaileysVersion,
   BufferJSON,
 } from '@whiskeysockets/baileys'
 import pino from 'pino'
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { config } from '../config.js'
 import { db } from '../db/index.js'
 import { canonicalJid, resolveNames, expandJids } from '../db/lidmap.js'
+import { getRetryMessage } from '../db/retryMessage.js'
+import { lidPairsFromKey } from '../util/lidPairs.js'
+import { backupSessionBeforeUpgrade, removeActiveSessionFiles } from '../util/sessionBackup.js'
 import { saveContactName, repairContactNames } from '../db/contactNames.js'
 import { applyUnreadUpdate, unreadState, recordUnreadMessage, applyUnreadReceipt } from '../db/unread.js'
 import { incomingContact } from '../util/contactIdentity.js'
@@ -32,9 +34,10 @@ const SUPERVISOR_INTERVAL_MS = 60_000
 let retries = 0
 let attemptStartedAt = 0
 let supervisorTimer = null
-let waVersion = null
 let connectWatchdog = null
 let currentSock = null
+let socketReady = false
+let closingSocket = null
 const connectionGate = createConnectionGate()
 let sessionDir = config.waSessionPath
 let linkedCache = null
@@ -99,33 +102,31 @@ export async function createWAClient(sessionPath, eventBus) {
   const attempt = connectionGate.begin()
   attemptStartedAt = Date.now()
 
-  // Close existing socket to prevent duplicate listeners
+  // In 7.x end() is async. Wait before reopening the auth store, including
+  // when a second reconnect request arrives while the first is closing it.
+  socketReady = false
+  setStatus(eventBus, 'connecting')
   if (currentSock) {
-    try { currentSock.end() } catch (_) {}
+    const previous = currentSock
     currentSock = null
+    closingSocket = previous.end().finally(() => { closingSocket = null })
   }
+  await closingSocket
+  if (!connectionGate.isCurrent(attempt)) return
 
   sessionDir = sessionPath
+  // Keep the pre-migration auth state. A failed snapshot must stop the socket
+  // from opening, rather than leave a migrated session that cannot roll back.
+  const backup = backupSessionBeforeUpgrade(sessionPath)
+  if (backup.created) logger.info({ files: backup.files }, 'saved pre-upgrade WhatsApp session snapshot')
   const { state, saveCreds } = await useMultiFileAuthState(sessionPath)
+  if (!connectionGate.isCurrent(attempt)) return
   refreshLinked()
   rememberMyJids(state.creds)
 
-  // Fetched from GitHub, which has no timeout by default. One request that
-  // never answered left a reconnect waiting forever: no socket, no error, no
-  // retry, and three weeks of messages never arrived. Fetch once, with a
-  // timeout; Baileys falls back to its bundled version on failure.
-  let version = waVersion
-  if (!version) {
-    const latest = await fetchLatestBaileysVersion({ timeout: 10_000 })
-    version = latest.version
-    if (latest.isLatest) waVersion = version
-  }
-
-  // Another attempt started while this one was awaiting; let that one win.
-  if (!connectionGate.isCurrent(attempt)) return
-
+  // Use the protocol version bundled with the pinned release. Its version
+  // fetch helper no longer honors the timeout we passed on 6.7.x.
   const sock = makeWASocket({
-    version,
     auth: {
       creds: state.creds,
       // Signal key lookups hit the filesystem on every decrypt. Uncached they
@@ -140,17 +141,9 @@ export async function createWAClient(sessionPath, eventBus) {
     // The first connect runs init queries while a full history sync is still in
     // flight; the 60s default times them out on an account with real history.
     defaultQueryTimeoutMs: undefined,
-    printQRInTerminal: false,
     syncFullHistory: true,
     mediaCache: undefined,
-    getMessage: async (key) => {
-      const msg = db.prepare('SELECT raw_json FROM messages WHERE id = ?').get(key.id)
-      if (msg?.raw_json) {
-        const parsed = JSON.parse(msg.raw_json, BufferJSON.reviver)
-        return parsed.message
-      }
-      return undefined
-    },
+    getMessage: getRetryMessage,
     logger,
   })
 
@@ -182,6 +175,7 @@ export async function createWAClient(sessionPath, eventBus) {
     }
 
     if (connection === 'open') {
+      socketReady = true
       retries = 0
       linkedCache = true
       eventBus.lastQr = null
@@ -235,6 +229,7 @@ export async function createWAClient(sessionPath, eventBus) {
     }
 
     if (connection === 'close') {
+      socketReady = false
       clearTimeout(connectWatchdog)
       setStatus(eventBus, 'close')
 
@@ -259,10 +254,13 @@ export async function createWAClient(sessionPath, eventBus) {
   clearTimeout(connectWatchdog)
   if (isLinked()) {
     connectWatchdog = setTimeout(() => {
-      if (!connectionGate.isCurrent(attempt) || eventBus.waStatus === 'open') return
+      if (!connectionGate.isCurrent(attempt) || socketReady) return
       logger.warn('WhatsApp did not connect in time, restarting the connection')
       // Ending the socket fires 'close', which schedules the retry.
-      try { sock.end(new Error('connect timeout')) } catch (_) { scheduleReconnect(sessionPath, eventBus, attempt) }
+      sock.end(new Error('connect timeout')).catch(err => {
+        logger.error({ err: err.message }, 'failed to end a stalled WhatsApp connection')
+        process.exit(1)
+      })
     }, CONNECT_WATCHDOG_MS)
   }
 
@@ -320,28 +318,8 @@ export async function createWAClient(sessionPath, eventBus) {
     }
   }
 
-  // Extract the LID/phone-number correspondence from a message key.
-  //
-  // Baileys 6.7.x carries the counterpart address on the key itself:
-  // senderPn/senderLid for direct chats, participantPn/participantLid inside
-  // groups. An earlier version of this code looked for remoteJidAlt and
-  // participantAlt, which this Baileys never emits — so lid_map stayed empty,
-  // names never propagated, and every contact appeared twice in the chat list,
-  // once per address.
   function extractMappingFromMessage(msg) {
-    const key = msg.key
-    if (!key) return
-
-    // Direct chat filed under the LID; the key names the phone number.
-    if (!key.fromMe) storeLidMapping(key.remoteJid, key.senderPn)
-    // Direct chat filed under the phone number; the key names the LID.
-    if (!key.fromMe) storeLidMapping(key.senderLid, key.remoteJid)
-    storeLidMapping(key.senderLid, key.senderPn)
-
-    // Inside a group the sender is the participant, addressed either way.
-    storeLidMapping(key.participant, key.participantPn)
-    storeLidMapping(key.participantLid, key.participant)
-    storeLidMapping(key.participantLid, key.participantPn)
+    for (const { lid, pn } of lidPairsFromKey(msg.key)) storeLidMapping(lid, pn)
   }
 
   function syncUnread(chat, source = 'live') {
@@ -755,10 +733,7 @@ function refreshLinked() {
 
 /** Delete the stored WhatsApp credentials so a fresh pairing can start. */
 export function clearSession() {
-  try {
-    rmSync(sessionDir, { recursive: true, force: true })
-    mkdirSync(sessionDir, { recursive: true })
-  } catch (_) {}
+  removeActiveSessionFiles(sessionDir)
   linkedCache = false
 }
 
@@ -798,7 +773,7 @@ export function isLinked() {
 }
 
 export function ensureConnected() {
-  if (!currentSock?.user) return null
+  if (!socketReady || !currentSock?.user) return null
   return currentSock
 }
 

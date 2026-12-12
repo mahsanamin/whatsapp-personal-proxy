@@ -7,7 +7,7 @@ whatsapp-personal-proxy/
 │                               Bundled into the server image and served at /api/cli/wpp
 ├── Makefile                    Thin wrapper over ./proxy
 ├── docker-compose.yml          Production stack
-├── docker-compose.override.yml Development overrides (hot reload)
+├── docker-compose.dev.yml      Development overrides (hot reload)
 ├── .env.example                Committed template; .env is gitignored
 ├── features/upcoming/          Self-contained briefs for features not implemented yet
 │
@@ -26,7 +26,7 @@ whatsapp-personal-proxy/
 │   │   ├── wa/
 │   │   │   ├── client.js       Baileys socket, event ingestion, name resolution
 │   │   │   ├── media.js        On-demand media download. Never automatic
-│   │   │   ├── send.js         Every send goes through here (flushes Baileys' event buffer)
+│   │   │   ├── send.js         Shared outbound WhatsApp send helper
 │   │   │   └── autoreply.js    Runs the active rule set on incoming messages
 │   │   ├── api/                One file per resource, each a Fastify plugin
 │   │   │   ├── auth.js         Console login, /auth/test, QR endpoints

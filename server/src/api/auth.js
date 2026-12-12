@@ -120,7 +120,7 @@ export default async function authRoutes(fastify) {
     const eventBus = fastify.eventBus
     eventBus.lastQr = null
     eventBus.qrTimestamp = null
-    createWAClient(config.waSessionPath, eventBus)
+    await createWAClient(config.waSessionPath, eventBus)
     return { ok: true, message: 'Generating fresh QR code...' }
   })
 
@@ -137,7 +137,7 @@ export default async function authRoutes(fastify) {
     eventBus.lastQr = null
     eventBus.qrTimestamp = null
     resetRetries()
-    createWAClient(config.waSessionPath, eventBus)
+    await createWAClient(config.waSessionPath, eventBus)
     return { ok: true, message: 'Unlinked. Scan a QR code to link again.' }
   })
 
@@ -189,7 +189,7 @@ export default async function authRoutes(fastify) {
   }, async () => {
     const { createWAClient, resetRetries } = await import('../wa/client.js')
     resetRetries()
-    createWAClient(config.waSessionPath, fastify.eventBus)
+    await createWAClient(config.waSessionPath, fastify.eventBus)
     return { ok: true, message: 'Reconnecting...' }
   })
 }

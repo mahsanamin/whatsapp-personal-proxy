@@ -13,6 +13,7 @@ if ! docker compose version >/dev/null 2>&1; then
     exit 1
   fi
 fi
+COMPOSE+=(-f docker-compose.yml)
 
 public_url() {
   if [ -f .env ]; then
@@ -48,7 +49,9 @@ MSG
 cmd_start() {
   require_env
   mkdir -p data/db data/wa-session data/media
-  "${COMPOSE[@]}" up -d --build
+  # nginx resolves its upstreams when it starts, so recreate it as well when
+  # switching from dev containers to the production images.
+  "${COMPOSE[@]}" up -d --build --force-recreate
   echo
   cmd_status
 }
@@ -56,7 +59,7 @@ cmd_start() {
 cmd_dev() {
   require_env
   mkdir -p data/db data/wa-session data/media
-  "${COMPOSE[@]}" up --build
+  "${COMPOSE[@]}" -f docker-compose.dev.yml up --build
 }
 
 cmd_stop() {

@@ -130,8 +130,8 @@ Pick **one** of these — don't expose `:3900` directly.
 tailscale serve --bg --https=443 http://127.0.0.1:3900
 ```
 
-Tailscale gives you `https://your-host.tail-xxxx.ts.net` with a real cert.
-Set `PUBLIC_URL` in `.env` to that URL and restart (`./proxy restart`).
+Tailscale prints the HTTPS URL. Set `PUBLIC_URL` in `.env` to that URL and restart
+(`./proxy restart`).
 
 ### Option B — Host nginx with Let's Encrypt
 
@@ -237,8 +237,9 @@ curl -H "Authorization: Bearer sk_..." \
 Server units run on `node:test`; the CLI suite is plain `unittest`. Neither needs a
 framework or a network.
 
-The `docker-compose.override.yml` mounts source for hot reload on the server
-and Vite dev server on the UI.
+`./proxy dev` loads `docker-compose.dev.yml`, which mounts source for hot reload.
+`./proxy start` switches back to the production images so Docker can restart the
+server if Node exits. Use `./proxy status`, `./proxy logs`, and `./proxy stop` in either mode.
 
 ### Pre-push checks
 
