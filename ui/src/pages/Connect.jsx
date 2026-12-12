@@ -1,9 +1,12 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 
-export default function Connect() {
+export default function Connect({ onLinked }) {
   const navigate = useNavigate()
+  // A ref so a new callback from the parent does not restart the poll below.
+  const onLinkedRef = useRef(onLinked)
+  onLinkedRef.current = onLinked
   const [qr, setQr] = useState(null)
   const [status, setStatus] = useState('checking') // checking | waiting | scan | expired | linking
   const [refreshing, setRefreshing] = useState(false)
@@ -39,6 +42,11 @@ export default function Connect() {
     // stale code after 25s, so a rotation gap used to look like a successful
     // scan and threw the user into an empty workspace.
     const apply = (data) => {
+      // App decides where "/" goes from its own copy of `linked`, read once at
+      // page load. Left stale, it bounced "/" straight back here, this page
+      // sent it to "/" again, and the loop ran until the browser's history
+      // throttle threw and blanked the page.
+      if (data.linked) onLinkedRef.current?.()
       if (data.status === 'open') {
         navigate('/')
         return true

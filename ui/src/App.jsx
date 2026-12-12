@@ -48,7 +48,7 @@ export default function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/login" element={authed ? <Navigate to="/" /> : <Login onLogin={handleLogin} />} />
-        <Route path="/connect" element={!authed ? <Navigate to="/login" /> : <Connect />} />
+        <Route path="/connect" element={!authed ? <Navigate to="/login" /> : <Connect onLinked={() => setLinked(true)} />} />
         <Route path="/tokens" element={!authed ? <Navigate to="/login" /> : <Tokens onLogout={handleLogout} />} />
         <Route path="/whitelist" element={!authed ? <Navigate to="/login" /> : <Whitelist />} />
         <Route path="/autoreply" element={!authed ? <Navigate to="/login" /> : <AutoReply />} />
