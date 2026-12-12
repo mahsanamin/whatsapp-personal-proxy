@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { testConversation } from './autoreply-conversation.mjs'
 import { createRequire } from 'node:module'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -60,6 +61,7 @@ try {
     }
     if (path === '/auth/wa/status') return json({ linked: true, status: 'open' })
     if (path === '/tokens' || path === '/tabs') return json([])
+    if (/^\/channels\/[^/]+\/picture$/.test(path)) return route.fulfill({ status: 404 })
     const match = path.match(/^\/channels\/(.+)\/(messages|read)$/)
     if (match?.[2] === 'messages') {
       if (match[1] === first && delayFirst) await wait(350)
@@ -137,6 +139,7 @@ try {
   assert.deepEqual(errors, [])
   if (process.env.BROWSER_SCREENSHOT) await page.screenshot({ path: process.env.BROWSER_SCREENSHOT })
   console.log('PASS: visible reads, hidden tabs, filtered chats, incoming messages, stale loads, failed loads, and unknown historical counts')
+  await testConversation(browser, 'http://127.0.0.1:5974')
 } finally {
   await browser?.close()
   vite.kill('SIGTERM')

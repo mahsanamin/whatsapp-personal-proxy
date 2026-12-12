@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api/client'
+import TestConversation from './TestConversation'
 
 const STARTER = `{
   "format": 1,
@@ -364,6 +365,7 @@ export default function AutoReply() {
           </button>
         </div>
 
+        <TestConversation ruleSets={ruleSets} enabled={settings?.enabled} />
         <ServerLimits settings={settings} onChange={setSettings} />
 
         {/* Rule sets */}
@@ -460,7 +462,7 @@ export default function AutoReply() {
             </div>
 
             <div className="mt-5 pt-4 border-t border-neutral-800">
-              <span className={label}>Test a message (nothing is sent)</span>
+              <span className={label}>Test draft against current chat state (nothing is sent)</span>
               <div className="flex flex-wrap gap-2">
                 <input value={testChat} onChange={(e) => setTestChat(e.target.value)} placeholder="Chat: +15555550100 or JID" className={`${input} w-56`} />
                 <input value={testText} onChange={(e) => setTestText(e.target.value)} placeholder="Message text" className={`${input} flex-1 min-w-48`} />
@@ -482,9 +484,9 @@ export default function AutoReply() {
                     {testResult.in_scope ? <span className="text-accent">is in scope</span> : <span className="text-red-400">is out of scope ({testResult.scope_reason})</span>}
                   </p>
                   <p className="text-neutral-400">
-                    Matching rule: {testResult.match ? <span className="text-neutral-200 font-mono">{testResult.match.rule_id}</span> : 'none'}
+                    Effective rule: {testResult.decision.rule_id || 'none'}
                   </p>
-                  {testResult.match && <p className="text-neutral-200 whitespace-pre-wrap">“{testResult.match.reply}”</p>}
+                  {testResult.decision.reply && <p className="text-neutral-200 whitespace-pre-wrap">{testResult.decision.reply}</p>}
                   <p className="text-neutral-400">
                     Right now it would {testResult.decision.action === 'would_send'
                       ? <span className="text-accent">reply</span>

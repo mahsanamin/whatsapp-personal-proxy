@@ -66,12 +66,18 @@ export function senderIdentity(senderJid) {
  * reach a group; this holds even if a group gets through some other way, so
  * a group's members and their numbers never reach a model.
  */
-export async function writeGeneratedReply({ decision, ruleSet, message, chatAliases, messageId, nowMs, action = 'sent', canRetry }) {
+export async function writeGeneratedReply({ decision, ruleSet, message, chatAliases, messageId, nowMs, action = 'sent', canRetry, testContext }) {
   const response = decision.rule.response
   if (!chatAliases.length || chatAliases.some(jid => !/@(s\.whatsapp\.net|lid)$/.test(jid))) {
     const fallbackText = decision.generate.fallbackText
     logger.warn({ rule: decision.rule.id }, 'auto-reply model reply refused outside a direct chat')
     return { text: fallbackText || null, generated: false, reason: 'llm_blocked:not_direct_chat' }
+  }
+  const context = testContext ?? {
+    history: response.context_messages > 0
+      ? recentMessages({ chatAliases, excludeId: messageId, limit: response.context_messages })
+      : [],
+    previousAnswer: lastBotAnswer(chatAliases, action, nowMs - ruleSet.options.conversation.gap_minutes * 60_000),
   }
   const result = await writeLlmReply({
     response,
@@ -80,18 +86,18 @@ export async function writeGeneratedReply({ decision, ruleSet, message, chatAlia
     nowMs,
     timezone: ruleSet.options.timezone,
     senderName: message.senderSaved ? message.senderName : null,
-    history: response.context_messages > 0
-      ? recentMessages({ chatAliases, excludeId: messageId, limit: response.context_messages })
-      : [],
+    ...context,
     incoming: { type: message.type, text: message.text },
-    previousAnswer: lastBotAnswer(chatAliases, action, nowMs - ruleSet.options.conversation.gap_minutes * 60_000),
     canRetry,
     ownerName: config.ownerName,
     gateway: config.llmGateway,
     // In a direct chat the sender is the chat, so its saved names are theirs.
-    guard: { contactNames: savedNameTokens(nowMs), allowedNames: savedNamesFor(chatAliases) },
+    guard: {
+      contactNames: savedNameTokens(testContext ? Date.now() : nowMs),
+      allowedNames: testContext && !message.senderSaved ? [] : savedNamesFor(chatAliases),
+    },
   })
-  if (!result.generated) logger.warn({ rule: decision.rule.id, reason: result.reason }, 'auto-reply model reply not used')
+  if (!testContext && !result.generated) logger.warn({ rule: decision.rule.id, reason: result.reason }, 'auto-reply model reply not used')
   return result
 }
 

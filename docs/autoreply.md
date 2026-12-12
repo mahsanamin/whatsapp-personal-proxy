@@ -8,6 +8,27 @@ page, or through the API (see "API" below).
 This sends real messages from your number, so everything starts switched off and the
 safety rules below cannot be turned off by a template.
 
+## Test conversation
+
+Open **Auto-reply → Test conversation**. The selector shows the active rule set by
+name. Choose another saved set to preview it, including one that is off, inactive, or
+in dry run. The panel shows which settings currently prevent live sends.
+
+Start with **Unknown sender**, search for a direct contact by saved name, or enter
+a phone number. Unknown sender has no number, saved name, or allow-list entry.
+The selected rule set still controls which senders it covers. A contact or number
+uses its locally stored identity and aliases. The simulator uses only the messages
+typed in this test and the replies it produced, even for saved contacts.
+
+Each turn shows the effective rule and its reply or skip reason. Model rules call the
+configured gateway and use the same output checks and fallback as live replies.
+Cooldowns, quotas and mutes start empty and accumulate within this test. When only
+the minimum gap delays a model reply, the test advances its clock and displays the
+delay. Turns run one at a time. **Reset** starts a fresh transcript and budget.
+Changing sender or rule set also starts over. Each test lasts up to 40 turns.
+An idle continuation expires after 30 minutes and can expire sooner under load.
+The separate one-message test in the JSON editor still accepts unsaved drafts.
+
 ## Turning it on
 
 Three things must all be true before anything is sent:
@@ -225,8 +246,9 @@ ordinary call for a dismissal in another language (`llm_chose_silence`).
 
 WPP checks the draft against the last bot answer in this DM, across its known aliases,
 within the configured conversation gap. It ignores case, whitespace and final periods
-or exclamation marks. Dry runs compare dry-run answers, and the console simulation
-compares sent answers. An exact repeat, a canned availability claim with no supplied
+or exclamation marks. Dry runs compare dry-run answers. The one-message draft test
+compares sent answers. Test conversation compares replies from its own transcript.
+An exact repeat, a canned availability claim with no supplied
 status, or a first-person claim about being in the owner's physical situation gets at
 most one correction attempt. The assistant reports a supplied owner status in the
 third person. If correction fails, WPP suppresses the reply and fallback. The log
@@ -488,7 +510,7 @@ curl -H "Authorization: Bearer sk_..." -H "Content-Type: application/json" \
      https://wpp.example.com/api/autoreply/test
 ```
 
-The test uses the address book to decide whether the chat is a saved sender. Add
+The one-message test uses the address book to decide whether the chat is a saved sender. Add
 `"saved": true` or `"saved": false` to try the other case, and `"sender_name"` to set
 the saved name. A rule with an "llm" reply really calls the model:
 `decision.generated` says whether the text came from it, and `decision.reason` why not.
