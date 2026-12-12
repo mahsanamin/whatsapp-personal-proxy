@@ -156,6 +156,21 @@ export async function createWAClient(sessionPath, eventBus) {
 
   currentSock = sock
 
+  // Incoming calls are reported as rejected the instant they ring. The proxy
+  // never rejects a call itself, so record every call stanza, and which device
+  // sent each state change, to find out who does.
+  sock.ws.on('CB:call', (node) => {
+    const info = Array.isArray(node.content) ? node.content[0] : null
+    logger.warn({
+      call: {
+        from: node.attrs?.from,
+        offline: node.attrs?.offline,
+        state: info?.tag,
+        attrs: info?.attrs,
+        children: Array.isArray(info?.content) ? info.content.map(c => c.tag) : undefined,
+      },
+    }, 'call stanza')
+  })
   sock.ev.on('creds.update', async () => {
     await saveCreds()
     refreshLinked()
