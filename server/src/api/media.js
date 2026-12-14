@@ -1,4 +1,3 @@
-import { generateWAMessage, generateMessageIDV2 } from '@whiskeysockets/baileys'
 import { requireAnyCredential } from '../middleware/token.js'
 import { loadRawMessage } from '../util/messageRef.js'
 import { refuseIfNotAllowed } from '../util/sendPermission.js'
@@ -24,8 +23,8 @@ function kindFromMime(mime = '') {
 /**
  * Build the Baileys content for one upload.
  *
- * Voice notes do not come through here: they are re-encoded to Ogg/Opus and
- * sent by sendVoiceNote, because phones will not play other codecs inline.
+ * Voice notes are prepared separately as Ogg/Opus because phones do not play
+ * other codecs inline.
  */
 function buildContent({ kind, buffer, mimetype, filename, caption, gif }) {
   switch (kind) {
@@ -45,38 +44,6 @@ function buildContent({ kind, buffer, mimetype, filename, caption, gif }) {
         ...(caption ? { caption } : {}),
       }
   }
-}
-
-/**
- * Send a prepared voice note with its waveform.
- *
- * sock.sendMessage cannot do this: for every ptt audio Baileys computes the
- * waveform itself through an optional decoder package we do not install, and on
- * failure it writes undefined over whatever waveform the caller passed. The
- * phone then draws a flat line. So build the message the way sendMessage does,
- * put the waveform back, and relay it.
- */
-async function sendVoiceNote(sock, jid, note, options) {
-  const msg = await generateWAMessage(jid, {
-    audio: note.audio,
-    mimetype: note.mimetype,
-    ptt: true,
-    seconds: note.seconds,
-  }, {
-    userJid: sock.user.id,
-    upload: sock.waUploadToServer,
-    messageId: generateMessageIDV2(sock.user?.id),
-    ...options,
-  })
-  msg.message.audioMessage.waveform = note.waveform
-  await sock.relayMessage(jid, msg.message, { messageId: msg.key.id })
-  // sendMessage emits our own message so the console sees the echo; keep that.
-  // upsertMessage is a Baileys buffered function: it switches event buffering
-  // on and leaves flushing to the socket's own processing loop. Called from
-  // here, outside that loop, it would hold messages.upsert and every other
-  // bufferable event until some unrelated incoming message flushed them.
-  sock.upsertMessage(msg, 'append').catch(() => {}).finally(() => sock.ev.flush())
-  return msg
 }
 
 export default async function mediaRoutes(fastify) {
@@ -147,7 +114,13 @@ export default async function mediaRoutes(fastify) {
       }
     }
 
-    const content = voiceNote ? null : buildContent({
+    const content = voiceNote ? {
+      audio: voiceNote.audio,
+      mimetype: voiceNote.mimetype,
+      ptt: true,
+      seconds: voiceNote.seconds,
+      waveform: voiceNote.waveform,
+    } : buildContent({
       kind,
       buffer,
       mimetype,
@@ -166,9 +139,7 @@ export default async function mediaRoutes(fastify) {
     }
 
     try {
-      const result = voiceNote
-        ? await sendVoiceNote(sock, jid, voiceNote, options)
-        : await sendMessage(sock, jid, content, options)
+      const result = await sendMessage(sock, jid, content, options)
       recordSentMessage(result)
       return {
         ok: true,
