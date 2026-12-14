@@ -17,7 +17,7 @@
     "@fastify/session": "^11.2.1",
     "@fastify/websocket": "^11.3.7",
     "@whiskeysockets/baileys": "7.2.2",
-    "better-sqlite3": "^11.0.0",
+    "better-sqlite3": "^13.2.0",
     "fastify": "^5.12.8",
     "nanoid": "^5.0.0",
     "pino": "^9.0.0",
