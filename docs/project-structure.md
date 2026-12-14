@@ -26,7 +26,7 @@ whatsapp-personal-proxy/
 │   │   ├── wa/
 │   │   │   ├── client.js       Baileys socket, event ingestion, name resolution
 │   │   │   ├── media.js        On-demand media download. Never automatic
-│   │   │   ├── send.js         Every send goes through here (flushes Baileys' event buffer)
+│   │   │   ├── send.js         Every send goes through here (Baileys handles echo buffering)
 │   │   │   └── autoreply.js    Runs the active rule set on incoming messages
 │   │   ├── api/                One file per resource, each a Fastify plugin
 │   │   │   ├── auth.js         Console login, /auth/test, QR endpoints

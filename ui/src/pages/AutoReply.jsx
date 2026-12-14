@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api/client'
+import TestConversation from './TestConversation'
 
 const STARTER = `{
   "format": 1,
@@ -185,6 +186,7 @@ export default function AutoReply() {
   const [editingId, setEditingId] = useState(null)
   const [draft, setDraft] = useState(null)
   const [problems, setProblems] = useState([])
+  const [warnings, setWarnings] = useState([])
   const [validNote, setValidNote] = useState(null)
   const [saving, setSaving] = useState(false)
 
@@ -282,6 +284,7 @@ export default function AutoReply() {
   const validate = (text = draft) => run(async () => {
     const result = await api('/autoreply/validate', { method: 'POST', body: { template: text } })
     setProblems(result.errors)
+    setWarnings(result.warnings || [])
     setValidNote(result.valid
       ? `Valid: ${result.summary.rules} rule${result.summary.rules === 1 ? '' : 's'}${result.summary.fallback ? ' plus a fallback' : ''}`
       : null)
@@ -362,6 +365,7 @@ export default function AutoReply() {
           </button>
         </div>
 
+        <TestConversation ruleSets={ruleSets} enabled={settings?.enabled} />
         <ServerLimits settings={settings} onChange={setSettings} />
 
         {/* Rule sets */}
@@ -439,6 +443,13 @@ export default function AutoReply() {
               </ul>
             )}
             {validNote && <p className="mt-2 text-xs text-accent">{validNote}</p>}
+            {validNote && warnings.length > 0 && (
+              <ul className="mt-2 space-y-1 text-xs text-amber-300 bg-amber-950/30 border border-amber-900/40 rounded-lg px-3 py-2">
+                {warnings.map((w, i) => (
+                  <li key={i}><span className="font-mono text-amber-200">{w.path}</span>: {w.message}</li>
+                ))}
+              </ul>
+            )}
             <div className="mt-3 flex gap-2">
               <button onClick={() => validate()} className="text-xs border border-neutral-700 text-neutral-300 hover:text-white rounded-lg px-4 py-2">Validate</button>
               <button
@@ -451,7 +462,7 @@ export default function AutoReply() {
             </div>
 
             <div className="mt-5 pt-4 border-t border-neutral-800">
-              <span className={label}>Test a message (nothing is sent)</span>
+              <span className={label}>Test draft against current chat state (nothing is sent)</span>
               <div className="flex flex-wrap gap-2">
                 <input value={testChat} onChange={(e) => setTestChat(e.target.value)} placeholder="Chat: +15555550100 or JID" className={`${input} w-56`} />
                 <input value={testText} onChange={(e) => setTestText(e.target.value)} placeholder="Message text" className={`${input} flex-1 min-w-48`} />
@@ -473,9 +484,9 @@ export default function AutoReply() {
                     {testResult.in_scope ? <span className="text-accent">is in scope</span> : <span className="text-red-400">is out of scope ({testResult.scope_reason})</span>}
                   </p>
                   <p className="text-neutral-400">
-                    Matching rule: {testResult.match ? <span className="text-neutral-200 font-mono">{testResult.match.rule_id}</span> : 'none'}
+                    Effective rule: {testResult.decision.rule_id || 'none'}
                   </p>
-                  {testResult.match && <p className="text-neutral-200 whitespace-pre-wrap">“{testResult.match.reply}”</p>}
+                  {testResult.decision.reply && <p className="text-neutral-200 whitespace-pre-wrap">{testResult.decision.reply}</p>}
                   <p className="text-neutral-400">
                     Right now it would {testResult.decision.action === 'would_send'
                       ? <span className="text-accent">reply</span>

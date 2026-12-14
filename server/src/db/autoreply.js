@@ -8,6 +8,7 @@ import {
   validateRuleSet, HANDOFF_RULE_ID, conversationStart, nextLoopStreak, textHash,
 } from '../util/autoreply.js'
 import { LIMIT_FIELDS, mergeLimits } from '../util/autoreplyLimits.js'
+import { nameTokens } from '../util/autoreplyGuard.js'
 
 const HOUR_MS = 60 * 60 * 1000
 const KEEP_DECISIONS_MS = 30 * 24 * HOUR_MS
@@ -28,11 +29,20 @@ export function isEnabled() {
   }
 }
 
+// Pending turns belong to this activation, even if the owner stops and
+// reactivates the identical template within the same SQLite timestamp.
+let activation = 0
+export function activeRevision() {
+  return activation
+}
+
 export function setEnabled(enabled) {
+  const changed = isEnabled() !== enabled
   db.prepare(`
     INSERT INTO autoreply_settings (key, value) VALUES ('enabled', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(enabled ? '1' : '0')
+  if (changed) activation += 1
 }
 
 // ─── Server limits ───────────────────────────────────────────────────
@@ -115,15 +125,21 @@ export function updateRuleSet(id, templateText, ruleSet) {
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).run(ruleSet.name, ruleSet.version, ruleSet.description, templateText, id)
-  return result.changes ? getRuleSet(id) : null
+  const row = result.changes ? getRuleSet(id) : null
+  if (row?.active) activation += 1
+  return row
 }
 
 export function deleteRuleSet(id) {
-  return db.prepare('DELETE FROM autoreply_rulesets WHERE id = ?').run(id).changes > 0
+  const active = getRuleSet(id)?.active
+  const deleted = db.prepare('DELETE FROM autoreply_rulesets WHERE id = ?').run(id).changes > 0
+  if (deleted && active) activation += 1
+  return deleted
 }
 
 /** Only one rule set is active at a time; activating one deactivates the rest. */
 export const setRuleSetState = db.transaction((id, { mode, active }) => {
+  const previous = getRuleSet(id)
   if (active === true) {
     db.prepare('UPDATE autoreply_rulesets SET active = 0 WHERE id != ?').run(id)
   }
@@ -135,6 +151,7 @@ export const setRuleSetState = db.transaction((id, { mode, active }) => {
     db.prepare(`UPDATE autoreply_rulesets SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
       .run(...values, id)
   }
+  if (sets.length && (previous?.active || active === true)) activation += 1
   return getRuleSet(id)
 })
 
@@ -170,6 +187,10 @@ export function isAllowlisted(aliases) {
 }
 
 // ─── Dedupe ──────────────────────────────────────────────────────────
+
+export function messageClaimed(messageId) {
+  return Boolean(db.prepare('SELECT 1 FROM autoreply_processed WHERE message_id = ?').get(messageId))
+}
 
 /** Claim a message id. False means it was already handled. */
 export function claimMessage(messageId, nowMs) {
@@ -208,6 +229,7 @@ export function loadContact(keys) {
 
 /** Write fields onto the canonical key. Fields left out keep their value. */
 export function saveContact(key, fields, nowMs) {
+  if (fields.muted_until || fields.last_manual_at || fields.last_sent_at) cancelBudget(expandJids(key))
   const columns = Object.keys(fields).filter(f => CONTACT_FIELDS.includes(f))
   db.prepare(`
     INSERT INTO autoreply_contacts (contact_key, updated_at${columns.map(c => `, ${c}`).join('')})
@@ -231,6 +253,94 @@ export function recordManualReply(key, atMs) {
 
 export function isBotReply(messageId) {
   return Boolean(db.prepare('SELECT 1 FROM autoreply_decisions WHERE reply_message_id = ? LIMIT 1').get(messageId))
+}
+
+/** Last bot answer in this chat and mode within the rule's conversation window. */
+export function lastBotAnswer(aliases, action, sinceMs) {
+  if (!aliases.length) return null
+  return db.prepare(`
+    SELECT reply_text FROM autoreply_decisions
+    WHERE chat_jid IN (${placeholders(aliases)}) AND action = ? AND at >= ?
+    ORDER BY at DESC, id DESC LIMIT 1
+  `).get(...aliases, action, sinceMs)?.reply_text ?? null
+}
+
+/**
+ * The latest messages of a chat (all its aliases), oldest first, for an LLM
+ * reply's context. `excludeId` is the message being answered.
+ * Each is { role: 'them' | 'owner' | 'bot', type, text }.
+ */
+export function recentMessages({ chatAliases, excludeId, limit }) {
+  if (!chatAliases.length || limit <= 0) return []
+  // A bot reply to the preceding turn may have finished while this incoming
+  // message was queued. Include it, but never include a later incoming turn.
+  const before = excludeId ? `AND (
+    (timestamp, rowid) < (SELECT timestamp, rowid FROM messages WHERE id = ?)
+    OR (is_from_me = 1 AND EXISTS (
+      SELECT 1 FROM autoreply_decisions d WHERE d.reply_message_id = messages.id AND d.action = 'sent'
+    ))
+  )` : ''
+  const rows = db.prepare(`
+    SELECT id, body, type, is_from_me FROM messages
+    WHERE jid IN (${placeholders(chatAliases)}) ${before}
+    ORDER BY timestamp DESC, rowid DESC LIMIT ?
+  `).all(...chatAliases, ...(excludeId ? [excludeId] : []), limit)
+  const own = rows.filter(r => r.is_from_me).map(r => r.id)
+  const bot = new Set(own.length
+    ? db.prepare(`SELECT reply_message_id AS id FROM autoreply_decisions WHERE reply_message_id IN (${placeholders(own)})`).all(...own).map(r => r.id)
+    : [])
+  return rows.reverse().map(r => ({
+    role: r.is_from_me ? (bot.has(r.id) ? 'bot' : 'owner') : 'them',
+    type: r.type,
+    text: r.body,
+  }))
+}
+
+// ─── Saved names, for the model-reply guard ──────────────────────────
+
+const NAME_CACHE_MS = 10 * 60 * 1000
+let nameCache = { at: -Infinity, tokens: new Set() }
+
+/**
+ * The name tokens of every contact in the address book (name_rank 3 and up).
+ * Rebuilt at most every ten minutes rather than per message: a contact saved
+ * a moment ago is a smaller risk than a slow reply path.
+ */
+export function savedNameTokens(nowMs = Date.now()) {
+  if (nowMs - nameCache.at < NAME_CACHE_MS) return nameCache.tokens
+  const names = db.prepare('SELECT DISTINCT display_name FROM channel_meta WHERE name_rank >= 3 AND display_name IS NOT NULL')
+    .all().map(r => r.display_name)
+  nameCache = { at: nowMs, tokens: nameTokens(names) }
+  return nameCache.tokens
+}
+
+/** Drop the cached name tokens, so the next read rebuilds them. */
+export function forgetSavedNameTokens() {
+  nameCache = { at: -Infinity, tokens: new Set() }
+}
+
+/** Every address-book name saved against these addresses. */
+export function savedNamesFor(aliases) {
+  if (!aliases.length) return []
+  return db.prepare(`
+    SELECT DISTINCT display_name FROM channel_meta
+    WHERE jid IN (${placeholders(aliases)}) AND name_rank >= 3 AND display_name IS NOT NULL
+  `).all(...aliases).map(r => r.display_name)
+}
+
+/** Ids of the owner's messages in a chat (all its aliases) sent after a time. */
+export function ownMessageIdsSince({ chatAliases, sinceMs, afterMessageId = null, maxAgeSeconds = 0 }) {
+  if (!chatAliases.length) return []
+  // WhatsApp timestamps have second precision and may lag local receipt.
+  // An owner message stored after this turn also counts if it is recent.
+  const since = new Date(sinceMs).toISOString()
+  const cutoff = new Date(sinceMs - maxAgeSeconds * 1000).toISOString()
+  const afterArrival = afterMessageId ? 'OR rowid > (SELECT rowid FROM messages WHERE id = ?)' : ''
+  return db.prepare(`
+    SELECT id FROM messages
+    WHERE jid IN (${placeholders(chatAliases)}) AND is_from_me = 1 AND timestamp >= ?
+      AND (timestamp > ? ${afterArrival})
+  `).all(...chatAliases, cutoff, since, ...(afterMessageId ? [afterMessageId] : [])).map(r => r.id)
 }
 
 /** Incoming messages from one sender in one chat since a time, for flood detection. */
@@ -318,6 +428,11 @@ export function loadReplyStats({ aliases, rulesetId, action, nowMs, conversation
     FROM autoreply_decisions WHERE action = ? AND ${inChat}
   `).get(hourAgo, dayAgo, since, HANDOFF_RULE_ID, since, HANDOFF_RULE_ID, since, action, ...aliases)
 
+  const replyTimes = chat.last_day ? db.prepare(`
+    SELECT at FROM autoreply_decisions WHERE action = ? AND ${inChat} AND at > ?
+    ORDER BY at DESC LIMIT 1000
+  `).all(action, ...aliases, dayAgo).map(row => row.at) : []
+
   const global = db.prepare('SELECT COUNT(*) AS c FROM autoreply_decisions WHERE action = ? AND at > ?').get(action, hourAgo)
 
   const ruleLastReplyAt = {}
@@ -338,6 +453,7 @@ export function loadReplyStats({ aliases, rulesetId, action, nowMs, conversation
     : []
 
   return {
+    replyTimes,
     lastReplyAt: chat?.last ?? null,
     contactRepliesLastHour: chat?.last_hour ?? 0,
     contactRepliesLastDay: chat?.last_day ?? 0,
@@ -356,7 +472,7 @@ export function loadReplyStats({ aliases, rulesetId, action, nowMs, conversation
  * read without changing anything. The engine saves `contactUpdate` afterwards;
  * the test endpoint does not.
  */
-export function contactSnapshot({ ruleSet, rulesetId, chatJid, senderJid, text, action, nowMs }) {
+export function contactSnapshot({ ruleSet, rulesetId, chatJid, senderJid, text, action, nowMs, alreadyIngested = false }) {
   const options = ruleSet.options
   const aliases = expandJids(chatJid)
   const contactKey = canonicalJid(chatJid)
@@ -367,14 +483,14 @@ export function contactSnapshot({ ruleSet, rulesetId, chatJid, senderJid, text, 
   const senderKeys = inGroup ? senderAliases.map(alias => senderKey(chatJid, alias)) : []
   const sender = inGroup ? loadContact(senderKeys) : null
 
-  const start = conversationStart({
+  const start = alreadyIngested ? contact.conversation_started_at : conversationStart({
     previousStart: contact.conversation_started_at,
     lastIncomingAt: contact.last_incoming_at,
     lastManualReplyAt: contact.last_manual_at,
     nowMs,
     gapMinutes: options.conversation.gap_minutes,
   })
-  const loop = nextLoopStreak({
+  const loop = alreadyIngested ? { streak: contact.loop_streak, checkedSentAt: contact.loop_checked_sent_at } : nextLoopStreak({
     previousStreak: contact.loop_streak,
     lastSentAt: contact.last_sent_at,
     checkedSentAt: contact.loop_checked_sent_at,
@@ -437,4 +553,38 @@ export function prune(nowMs) {
   db.prepare('DELETE FROM autoreply_decisions WHERE at < ?').run(nowMs - KEEP_DECISIONS_MS)
   db.prepare('DELETE FROM autoreply_contacts WHERE updated_at < ? AND (muted_until IS NULL OR muted_until < ?)').run(nowMs - KEEP_DECISIONS_MS, nowMs)
   pruneDecryptFailures(nowMs)
+}
+
+export function budgetFor(aliases) {
+  return aliases.some(jid => db.prepare('SELECT 1 FROM autoreply_pending WHERE contact = ?').get(jid))
+}
+
+export function cancelBudget(aliases) {
+  if (aliases.length) db.prepare(`DELETE FROM autoreply_pending WHERE contact IN (${placeholders(aliases)})`).run(...aliases)
+}
+
+export function pendingBudgets() {
+  return db.prepare('SELECT * FROM autoreply_pending').all()
+}
+
+export function hasBudget(token) {
+  return Boolean(db.prepare('SELECT 1 FROM autoreply_pending WHERE token = ?').get(token))
+}
+
+export function takeBudget(token) {
+  return db.prepare('DELETE FROM autoreply_pending WHERE token = ?').run(token).changes === 1
+}
+
+export function saveBudget(contact, token, due, batch) {
+  db.prepare(`
+    INSERT INTO autoreply_pending VALUES (?, ?, ?, ?)
+    ON CONFLICT(contact) DO UPDATE SET token = excluded.token, due = excluded.due, batch = excluded.batch
+  `).run(contact, token, due, JSON.stringify(batch))
+}
+
+export function claimedText(id) {
+  return db.prepare(`
+    SELECT jid, from_jid, body FROM messages JOIN autoreply_processed ON message_id = messages.id
+    WHERE messages.id = ? AND is_from_me = 0 AND type = 'text'
+  `).get(id)
 }

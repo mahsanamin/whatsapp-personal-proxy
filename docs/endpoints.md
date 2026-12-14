@@ -37,12 +37,13 @@ Common codes: `BAD_INPUT`, `UNAUTHORIZED`, `INVALID_TOKEN`, `MISSING_SCOPE`, `NO
 | `tabs:manage` | Create, rename, and delete tabs |
 | `wa:admin` | Force reconnect and QR refresh |
 | `autoreply:manage` | Manage auto-reply rule sets, test them, read the decision log, mute contacts. Cannot put a rule set live, turn on the kill switch, or change the server limits |
+| `autoreply:llm` | Only together with `autoreply:manage`: also create, edit, activate (in `dry_run`) and test rule sets with an "llm" reply, and read model-written reply text in the decision log. The model reads the recent messages of the chat it answers, so treat this like `channels:read`. Still cannot put anything live |
 
 ## Health and identity
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/health` | none | `{ ok, wa, uptime }` |
+| `GET` | `/api/health` | none | `{ ok, wa, wa_since, wa_down_seconds, uptime }` |
 | `GET` | `/api/auth/test` | any credential | Identity, scopes, WhatsApp link state. `wpp connect` calls this |
 
 `/api/auth/test` also returns `personal_numbers` when the caller holds `personal:send`.
@@ -102,7 +103,7 @@ All three are rate limited by `RATE_LIMIT_SEND`.
 | `POST` | `/api/personal/send` | `personal:send` | `{ to, message }` — `to` must be the linked account or in `PERSONAL_NUMBERS` |
 | `POST` | `/api/others/send` | `others:send` | `{ to, message }` — `to` must be whitelisted |
 | `POST` | `/api/groups/send` | `groups:send` | `{ jid, message }` — `jid` must end in `@g.us` **and be on the allow list** |
-| `POST` | `/api/send` | session | `{ jid, message }` — console only, reaches any JID. Never exposed to a token under any scope |
+| `POST` | `/api/send` | session | `{ jid, message }` — console only, reaches any JID. Never exposed to a token under any scope. Returns `503 WA_DISCONNECTED` while offline or `502 WA_SEND_FAILED` without a confirmed message ID. |
 
 **Who may message whom.** The console holds a session and may message anyone.
 An API key may only reach the linked account, `PERSONAL_NUMBERS`, and entries on the allow list
@@ -158,9 +159,10 @@ errors come back as `400 BAD_INPUT` with the full list in `details: [{ path, mes
 | `PUT` | `/api/autoreply/rulesets/:id` | `autoreply:manage` | `{ template }`. A live rule set goes back to `dry_run` |
 | `PATCH` | `/api/autoreply/rulesets/:id` | `autoreply:manage` | `{ mode?, active? }`. Activating one deactivates the rest. Leaving a set active and `live` needs the console session, otherwise `403 MISSING_SCOPE` |
 | `DELETE` | `/api/autoreply/rulesets/:id` | `autoreply:manage` | The decision log is kept |
-| `POST` | `/api/autoreply/validate` | `autoreply:manage` | `{ template }` → `{ valid, errors, summary }` |
-| `POST` | `/api/autoreply/test` | `autoreply:manage` | `{ template \| ruleset_id, chat, text, type? }` → scope, matching rule, reply, and whether it would send now. Sends and logs nothing |
-| `GET` | `/api/autoreply/decisions` | `autoreply:manage` | `?limit=` (max 500) `&ruleset_id=` |
+| `POST` | `/api/autoreply/validate` | `autoreply:manage` | `{ template }` → `{ valid, errors, warnings, summary }` |
+| `POST` | `/api/autoreply/conversation` | session | Preview one text turn with `{ ruleset_id, sender, text, continuation? }`. Use `"unknown"`, a number, or a direct-chat JID. Returns an opaque continuation, `sender_saved`, and a decision with action, reason, effective rule ID, reply, generated/fallback flags, and simulated delay in milliseconds. Each continuation belongs to its session, sender and saved template. Omit it to reset. An expired or mismatched continuation returns 409. 20 requests per minute. |
+| `POST` | `/api/autoreply/test` | `autoreply:manage` | `{ template \| ruleset_id, chat, text, type?, saved?, sender_name? }` → scope, whether the sender is saved, matching rule, reply, and whether it would send now. An "llm" rule calls the model (`decision.generated`); the response is `no-store`. Sends and logs nothing. 20 per minute. Rule sets with an "llm" reply need the console or `autoreply:llm` here and in the create, edit and activate routes, otherwise `403 MISSING_SCOPE` |
+| `GET` | `/api/autoreply/decisions` | `autoreply:manage` | `?limit=` (max 500) `&ruleset_id=`. Without `autoreply:llm`, a reply a model may have written comes back with `reply_text: null` and `reply_redacted: true` |
 | `GET` | `/api/autoreply/contacts` | `autoreply:manage` | Per-contact replies, conversation count, mute state |
 | `POST` | `/api/autoreply/contacts/:jid/mute` | `autoreply:manage` | `{ minutes? }`, default 1440 |
 | `DELETE` | `/api/autoreply/contacts/:jid/mute` | `autoreply:manage` | `:jid` may be `<group>\|<sender>` for a sender muted inside a group |

@@ -178,6 +178,22 @@ export function runMigrations(db) {
     CREATE INDEX IF NOT EXISTS idx_autoreply_decisions_at   ON autoreply_decisions(at);
     CREATE INDEX IF NOT EXISTS idx_autoreply_decisions_reply ON autoreply_decisions(reply_message_id);
 
+    -- Only references to claimed live messages, never a second copy of chat text.
+    CREATE TABLE IF NOT EXISTS autoreply_pending (
+      contact TEXT PRIMARY KEY,
+      token TEXT NOT NULL UNIQUE,
+      due INTEGER NOT NULL,
+      batch TEXT NOT NULL
+    );
+
+    -- Invalidate even when an identical rule is reactivated within one second.
+    CREATE TRIGGER IF NOT EXISTS autoreply_pending_rules_update AFTER UPDATE ON autoreply_rulesets
+    WHEN OLD.active = 1 OR NEW.active = 1 BEGIN DELETE FROM autoreply_pending; END;
+    CREATE TRIGGER IF NOT EXISTS autoreply_pending_rules_delete AFTER DELETE ON autoreply_rulesets
+    WHEN OLD.active = 1 BEGIN DELETE FROM autoreply_pending; END;
+    CREATE TRIGGER IF NOT EXISTS autoreply_pending_disabled AFTER UPDATE ON autoreply_settings
+    WHEN NEW.key = 'enabled' AND NEW.value = '0' BEGIN DELETE FROM autoreply_pending; END;
+
     -- At most one answer per message, even when WhatsApp redelivers it.
     CREATE TABLE IF NOT EXISTS autoreply_processed (
       message_id  TEXT PRIMARY KEY,

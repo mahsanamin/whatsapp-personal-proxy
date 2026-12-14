@@ -1,33 +1,43 @@
 import makeWASocket, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
-  DisconnectReason,
   Browsers,
-  fetchLatestBaileysVersion,
   BufferJSON,
 } from '@whiskeysockets/baileys'
 import pino from 'pino'
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { config } from '../config.js'
 import { db } from '../db/index.js'
 import { canonicalJid, resolveNames, expandJids } from '../db/lidmap.js'
+import { getRetryMessage } from '../db/retryMessage.js'
+import { lidPairsFromKey } from '../util/lidPairs.js'
+import { backupSessionBeforeUpgrade, removeActiveSessionFiles } from '../util/sessionBackup.js'
 import { saveContactName, repairContactNames } from '../db/contactNames.js'
 import { applyUnreadUpdate, unreadState, recordUnreadMessage, applyUnreadReceipt } from '../db/unread.js'
 import { incomingContact } from '../util/contactIdentity.js'
 import { jidUser } from '../util/jid.js'
 import { createConnectionGate } from '../util/connectionGate.js'
+import { disconnectAction, retryDelay } from '../util/reconnectPolicy.js'
+import { createConnectionSupervisor } from '../util/connectionSupervisor.js'
 import { describeContacts } from '../util/vcard.js'
 import { forgetProfilePicture } from './pictures.js'
-import { onMessageIngested, noteDecryptFailure } from './autoreply.js'
+import { onMessageIngested, noteDecryptFailure, restoreBudgets } from './autoreply.js'
 
 const MAX_RETRIES = 10
 // A linked account that has not reached 'open' by now is stuck, not slow.
 const CONNECT_WATCHDOG_MS = 90_000
+// An attempt younger than this is still in flight, even before its socket
+// reports anything. Longer than the watchdog, so a stuck one is ended first.
+const ATTEMPT_IN_FLIGHT_MS = 120_000
+const SUPERVISOR_INTERVAL_MS = 60_000
 let retries = 0
-let waVersion = null
+let attemptStartedAt = 0
+let supervisorTimer = null
 let connectWatchdog = null
 let currentSock = null
+let openSocket = null
+let closingSocket = null
 const connectionGate = createConnectionGate()
 let sessionDir = config.waSessionPath
 let linkedCache = null
@@ -90,34 +100,33 @@ export async function createWAClient(sessionPath, eventBus) {
   // Supersede any earlier attempt and its pending retry, so the socket ended
   // below cannot schedule a reconnect that replaces the one created here.
   const attempt = connectionGate.begin()
+  attemptStartedAt = Date.now()
 
-  // Close existing socket to prevent duplicate listeners
+  // In 7.x end() is async. Wait before reopening the auth store, including
+  // when a second reconnect request arrives while the first is closing it.
+  openSocket = null
+  setStatus(eventBus, 'connecting')
   if (currentSock) {
-    try { currentSock.end() } catch (_) {}
+    const previous = currentSock
     currentSock = null
+    closingSocket = previous.end().finally(() => { closingSocket = null })
   }
+  await closingSocket
+  if (!connectionGate.isCurrent(attempt)) return
 
   sessionDir = sessionPath
+  // Keep the pre-migration auth state. A failed snapshot must stop the socket
+  // from opening, rather than leave a migrated session that cannot roll back.
+  const backup = backupSessionBeforeUpgrade(sessionPath)
+  if (backup.created) logger.info({ files: backup.files }, 'saved pre-upgrade WhatsApp session snapshot')
   const { state, saveCreds } = await useMultiFileAuthState(sessionPath)
+  if (!connectionGate.isCurrent(attempt)) return
   refreshLinked()
   rememberMyJids(state.creds)
 
-  // Fetched from GitHub, which has no timeout by default. One request that
-  // never answered left a reconnect waiting forever: no socket, no error, no
-  // retry, and three weeks of messages never arrived. Fetch once, with a
-  // timeout; Baileys falls back to its bundled version on failure.
-  let version = waVersion
-  if (!version) {
-    const latest = await fetchLatestBaileysVersion({ timeout: 10_000 })
-    version = latest.version
-    if (latest.isLatest) waVersion = version
-  }
-
-  // Another attempt started while this one was awaiting; let that one win.
-  if (!connectionGate.isCurrent(attempt)) return
-
+  // Use the protocol version bundled with the pinned release. Its version
+  // fetch helper no longer honors the timeout we passed on 6.7.x.
   const sock = makeWASocket({
-    version,
     auth: {
       creds: state.creds,
       // Signal key lookups hit the filesystem on every decrypt. Uncached they
@@ -132,17 +141,9 @@ export async function createWAClient(sessionPath, eventBus) {
     // The first connect runs init queries while a full history sync is still in
     // flight; the 60s default times them out on an account with real history.
     defaultQueryTimeoutMs: undefined,
-    printQRInTerminal: false,
     syncFullHistory: true,
     mediaCache: undefined,
-    getMessage: async (key) => {
-      const msg = db.prepare('SELECT raw_json FROM messages WHERE id = ?').get(key.id)
-      if (msg?.raw_json) {
-        const parsed = JSON.parse(msg.raw_json, BufferJSON.reviver)
-        return parsed.message
-      }
-      return undefined
-    },
+    getMessage: getRetryMessage,
     logger,
   })
 
@@ -155,11 +156,14 @@ export async function createWAClient(sessionPath, eventBus) {
   })
 
   sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect, qr } = update
+
     // Events from a socket that has been replaced describe a connection nobody
     // uses any more: its QR is unscannable and its close was intentional.
-    if (!connectionGate.isCurrent(attempt)) return
-
-    const { connection, lastDisconnect, qr } = update
+    if (!connectionGate.isCurrent(attempt)) {
+      if (connection === 'close') logClose(lastDisconnect, attempt, false)
+      return
+    }
 
     if (qr) {
       // Convert QR string to base64 PNG
@@ -171,11 +175,12 @@ export async function createWAClient(sessionPath, eventBus) {
     }
 
     if (connection === 'open') {
+      openSocket = sock
       retries = 0
       linkedCache = true
       eventBus.lastQr = null
-      eventBus.waStatus = 'open'
-      eventBus.emit('wa.status', { status: 'open' })
+      setStatus(eventBus, 'open')
+      logger.info({ attempt }, 'WhatsApp connection open')
 
       // Repair any history that was ingested before the mapping fields above
       // were read correctly.
@@ -188,6 +193,8 @@ export async function createWAClient(sessionPath, eventBus) {
           logger.info({ repaired }, 'backfilled LID/phone-number mappings')
         }
       } catch (_) {}
+
+      restoreBudgets()
 
       // Sync all groups into channel_meta on connect
       try {
@@ -220,36 +227,27 @@ export async function createWAClient(sessionPath, eventBus) {
     }
 
     if (connection === 'connecting') {
-      eventBus.waStatus = 'connecting'
-      eventBus.emit('wa.status', { status: 'connecting' })
+      setStatus(eventBus, 'connecting')
     }
 
     if (connection === 'close') {
+      openSocket = null
       clearTimeout(connectWatchdog)
-      eventBus.waStatus = 'close'
-      eventBus.emit('wa.status', { status: 'close' })
+      setStatus(eventBus, 'close')
 
-      const code = lastDisconnect?.error?.output?.statusCode
+      const decision = logClose(lastDisconnect, attempt, true)
 
-      const isLoggedOut = code === DisconnectReason.loggedOut
-      const isForbidden = code === DisconnectReason.forbidden
-
-      if (isLoggedOut) {
+      if (decision.action === 'clear') {
         // The phone unlinked this device: the credentials are dead. Clear them
         // so the console can offer a QR code again instead of insisting it is
         // still linked.
+        logger.warn({ code: decision.code }, 'WhatsApp logged this device out, clearing the session; link again from the console')
         clearSession()
         eventBus.emit('wa.logged_out')
         return
       }
 
-      if (isForbidden) {
-        // Possibly temporary. Do not destroy working credentials over it.
-        eventBus.emit('wa.logged_out')
-        return
-      }
-
-      scheduleReconnect(sessionPath, eventBus, attempt)
+      scheduleReconnect(sessionPath, eventBus, attempt, decision)
     }
   })
 
@@ -258,10 +256,13 @@ export async function createWAClient(sessionPath, eventBus) {
   clearTimeout(connectWatchdog)
   if (isLinked()) {
     connectWatchdog = setTimeout(() => {
-      if (!connectionGate.isCurrent(attempt) || eventBus.waStatus === 'open') return
+      if (!connectionGate.isCurrent(attempt) || openSocket) return
       logger.warn('WhatsApp did not connect in time, restarting the connection')
       // Ending the socket fires 'close', which schedules the retry.
-      try { sock.end(new Error('connect timeout')) } catch (_) { scheduleReconnect(sessionPath, eventBus, attempt) }
+      sock.end(new Error('connect timeout')).catch(err => {
+        logger.error({ err: err.message }, 'failed to end a stalled WhatsApp connection')
+        process.exit(1)
+      })
     }, CONNECT_WATCHDOG_MS)
   }
 
@@ -319,28 +320,8 @@ export async function createWAClient(sessionPath, eventBus) {
     }
   }
 
-  // Extract the LID/phone-number correspondence from a message key.
-  //
-  // Baileys 6.7.x carries the counterpart address on the key itself:
-  // senderPn/senderLid for direct chats, participantPn/participantLid inside
-  // groups. An earlier version of this code looked for remoteJidAlt and
-  // participantAlt, which this Baileys never emits — so lid_map stayed empty,
-  // names never propagated, and every contact appeared twice in the chat list,
-  // once per address.
   function extractMappingFromMessage(msg) {
-    const key = msg.key
-    if (!key) return
-
-    // Direct chat filed under the LID; the key names the phone number.
-    if (!key.fromMe) storeLidMapping(key.remoteJid, key.senderPn)
-    // Direct chat filed under the phone number; the key names the LID.
-    if (!key.fromMe) storeLidMapping(key.senderLid, key.remoteJid)
-    storeLidMapping(key.senderLid, key.senderPn)
-
-    // Inside a group the sender is the participant, addressed either way.
-    storeLidMapping(key.participant, key.participantPn)
-    storeLidMapping(key.participantLid, key.participant)
-    storeLidMapping(key.participantLid, key.participantPn)
+    for (const { lid, pn } of lidPairsFromKey(msg.key)) storeLidMapping(lid, pn)
   }
 
   function syncUnread(chat, source = 'live') {
@@ -755,10 +736,8 @@ function refreshLinked() {
 
 /** Delete the stored WhatsApp credentials so a fresh pairing can start. */
 export function clearSession() {
-  try {
-    rmSync(sessionDir, { recursive: true, force: true })
-    mkdirSync(sessionDir, { recursive: true })
-  } catch (_) {}
+  openSocket = null
+  removeActiveSessionFiles(sessionDir)
   linkedCache = false
 }
 
@@ -782,6 +761,11 @@ export function recordSentMessage(raw) {
   }
 }
 
+// Delayed replies belong to the connection that received the turn.
+export function getOpenSocket() {
+  return openSocket
+}
+
 export function getSock() {
   return currentSock
 }
@@ -798,24 +782,54 @@ export function isLinked() {
 }
 
 export function ensureConnected() {
-  if (!currentSock?.user) return null
-  return currentSock
+  return openSocket?.user ? openSocket : null
 }
 
 /**
- * Retry with exponential backoff, and never stop. Giving up after a fixed
- * count left the proxy disconnected until someone restarted it, and a
- * reconnect that threw was never retried at all.
+ * Status plus when it began, and when the connection was last open, so
+ * /health can say how long it has been down.
  */
-function scheduleReconnect(sessionPath, eventBus, attempt) {
-  const delay = Math.min(1000 * Math.pow(2, retries), 60_000)
+function setStatus(eventBus, status) {
+  const now = Date.now()
+  if (eventBus.waStatus !== status) eventBus.waStatusSince = now
+  if (status === 'open') eventBus.waDownSince = null
+  else if (eventBus.waStatus === 'open' || !eventBus.waDownSince) eventBus.waDownSince = now
+  eventBus.waStatus = status
+  eventBus.emit('wa.status', { status })
+}
+
+/**
+ * Every close is logged, superseded or not. The close that started 3.5 days
+ * of silence was never logged, so nobody could tell which path swallowed it.
+ */
+function logClose(lastDisconnect, attempt, current) {
+  const decision = disconnectAction(lastDisconnect?.error?.output?.statusCode)
+  logger.warn({
+    code: decision.code,
+    reason: decision.name,
+    message: lastDisconnect?.error?.message,
+    attempt,
+    current,
+    action: current ? decision.action : 'ignored, superseded by a newer attempt',
+  }, 'WhatsApp connection closed')
+  return decision
+}
+
+/**
+ * Retry with backoff, and never stop. Giving up after a fixed count left the
+ * proxy disconnected until someone restarted it, and a reconnect that threw
+ * was never retried at all. The backoff speed comes from the close code.
+ */
+function scheduleReconnect(sessionPath, eventBus, attempt, decision = disconnectAction(null)) {
+  const delay = retryDelay(decision.backoff, retries)
   retries++
   if (retries === MAX_RETRIES) {
-    logger.warn({ retries }, 'WhatsApp still not reconnected, retrying every minute')
+    logger.warn({ retries }, 'WhatsApp still not reconnected, retrying with the longest backoff')
     eventBus.emit('wa.failed', { message: 'Max reconnect attempts reached' })
   }
   // Through the gate, so a superseded attempt can never schedule a retry.
-  connectionGate.retryLater(attempt, delay, () => {
+  const scheduled = connectionGate.retryLater(attempt, delay, () => {
+    logger.info({ retries }, 'reconnecting to WhatsApp')
     createWAClient(sessionPath, eventBus).catch(err => {
       logger.warn({ err: err.message }, 'reconnect failed')
       // The failed call already took the newest token; claim a fresh one so
@@ -823,6 +837,45 @@ function scheduleReconnect(sessionPath, eventBus, attempt) {
       scheduleReconnect(sessionPath, eventBus, connectionGate.begin())
     })
   })
+  if (scheduled) {
+    logger.warn({ attempt, delayMs: delay, retries, backoff: decision.backoff, reason: decision.name }, 'WhatsApp reconnect scheduled')
+  } else {
+    logger.warn({ attempt, reason: decision.name }, 'WhatsApp reconnect skipped: attempt is no longer current; the supervisor recovers if nothing else does')
+  }
+}
+
+/**
+ * Independent of the gate and of how the socket died: reconnects a linked
+ * account that has stayed down, and exits so Docker restarts the container if
+ * that does not help either. A restart is what fixed the 3.5-day outage.
+ */
+export function startConnectionSupervisor(sessionPath, eventBus) {
+  if (supervisorTimer) return
+  const supervisor = createConnectionSupervisor()
+  supervisorTimer = setInterval(() => {
+    const now = Date.now()
+    const { action, downMs } = supervisor.tick({
+      now,
+      linked: isLinked(),
+      pairing: Boolean(eventBus.lastQr),
+      open: eventBus.waStatus === 'open',
+      attemptInProgress: connectionGate.hasPending() || now - attemptStartedAt < ATTEMPT_IN_FLIGHT_MS,
+    })
+    const downMinutes = Math.round(downMs / 60_000)
+
+    if (action === 'reconnect') {
+      logger.warn({ downMinutes, status: eventBus.waStatus }, 'supervisor: WhatsApp down with no reconnect in flight, starting a fresh connection')
+      createWAClient(sessionPath, eventBus).catch(err => {
+        logger.warn({ err: err.message }, 'supervisor: reconnect failed, will try again')
+      })
+    }
+
+    if (action === 'exit') {
+      logger.fatal({ downMinutes, status: eventBus.waStatus }, 'supervisor: WhatsApp still down despite reconnects, exiting so Docker restarts the container')
+      try { currentSock?.end() } catch (_) {}
+      process.exit(1)
+    }
+  }, SUPERVISOR_INTERVAL_MS)
 }
 
 export function resetRetries() {
@@ -833,7 +886,7 @@ export function resetRetries() {
 // Graceful shutdown
 process.on('SIGTERM', async () => {
   if (currentSock) {
-    try { currentSock.end() } catch (_) {}
+    try { await currentSock.end() } catch (_) {}
   }
   process.exit(0)
 })
