@@ -64,7 +64,7 @@ export const DEFAULT_FLOOD = { max_messages: 8, window_seconds: 60, mute_minutes
 export const DEFAULT_LOOP = { reply_within_seconds: 3, streak: 3, mute_minutes: 1440 }
 export const HANDOFF_RULE_ID = '_handoff'
 const CONTACT_CAP_KEYS = ['max_replies_per_contact_per_hour', 'max_replies_per_contact_per_day']
-const RULE_KEYS = ['id', 'match', 'response', 'cooldown_minutes', 'once_per_chat', 'quiet_hours', 'active_hours', ...CONTACT_CAP_KEYS]
+const RULE_KEYS = ['id', 'match', 'response', 'cooldown_minutes', 'once_per_chat', 'quiet_hours', 'active_hours', 'max_replies_per_conversation', ...CONTACT_CAP_KEYS]
 const MATCH_KEYS = ['keywords', 'keywords_mode', 'exact', 'regex', 'types', 'chats', 'from']
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/
 const CHAT_JID = /^(?:\d{5,20}@s\.whatsapp\.net|\d{1,30}@lid|[\d-]{5,60}@g\.us)$/
@@ -477,6 +477,11 @@ function validateRule(rule, path, fail, { requireMatch }) {
   }
   out.response = validateResponse(rule.response, join(path, 'response'), fail)
 
+  if (rule.max_replies_per_conversation !== undefined) {
+    const key = join(path, 'max_replies_per_conversation')
+    if (!out.match?.chats.length || out.match.chats.some(jid => jid.endsWith('@g.us'))) fail(key, 'List direct contacts in match.chats')
+    out.max_replies_per_conversation = validateCount(rule.max_replies_per_conversation, key, fail, { min: 1, max: 100 })
+  }
   const cooldown = validateMinutes(rule.cooldown_minutes, join(path, 'cooldown_minutes'), fail)
   if (cooldown !== undefined) out.cooldown_minutes = cooldown
   const once = validateBool(rule.once_per_chat, join(path, 'once_per_chat'), fail)
@@ -1128,7 +1133,7 @@ export function decide({ ruleSet, message, nowMs, stats = {}, limits }) {
   }
 
   const conversation = options.conversation
-  if ((stats.conversationReplies || 0) >= conversation.max_replies) {
+  if ((stats.conversationReplies || 0) >= (rule.max_replies_per_conversation ?? conversation.max_replies)) {
     if (!conversation.handoff_text || stats.conversationHandoffSent) return skip('conversation_cap', rule)
     const limited = sharedLimit()
     if (limited) return skip(limited, rule)
@@ -1159,8 +1164,16 @@ export function decide({ ruleSet, message, nowMs, stats = {}, limits }) {
   const limited = sharedLimit()
   if (limited) {
     const decision = skip(limited, rule)
-    if (limited === 'min_gap' && rule.response.type === 'llm' && !sharedLimit(false)) {
+    if (rule.response.type !== 'llm') return decision
+    const quota = sharedLimit(false)
+    if (limited === 'min_gap' && !quota) {
       decision.retryAt = stats.lastReplyAt + caps.minGapMs
+    } else if (message.type === 'text' && quota?.startsWith('contact_') && stats.globalRepliesLastHour < caps.perHour && stats.replyTimes) {
+      // The Nth newest reply must leave each rolling window, even after a cap reduction.
+      const expires = (cap, hours) => (stats.replyTimes[cap - 1] ?? -Infinity) + hours * 3_600_000
+      const due = Math.max(expires(caps.perContactHour, 1), expires(caps.perContactDay, 24),
+        stats.lastReplyAt + caps.minGapMs)
+      if (due > nowMs) decision.budgetAt = due
     }
     return decision
   }

@@ -107,7 +107,9 @@ test('honors scope, explicit silence, the output guard, gateway failures, and is
   const first = await turn()
   t.mock.timers.tick(31_000)
   const second = await turn({ continuation: first.json().continuation, text: 'Second fold?' })
-  assert.equal(second.json().decision.reason, 'contact_hourly_limit')
+  assert.equal(second.json().decision.delay_ms, 3_569_000)
+  assert.equal(second.json().decision.action, 'would_send')
+  assert.equal(second.json().decision.reason, 'llm_fallback:http_503')
   assert.equal((await turn()).json().decision.action, 'would_send')
   const scoped = { ...template, scope: { allowlist: true } }
   row = store.createRuleSet(JSON.stringify(scoped), scoped)

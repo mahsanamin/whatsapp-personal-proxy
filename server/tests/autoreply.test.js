@@ -660,3 +660,19 @@ test('an API key can never leave a rule set active and live', () => {
   assert.equal(stateChangeRefusal({ ...token, current: { mode: 'off', active: false }, next: { mode: 'dry_run', active: true } }), null)
   assert.equal(stateChangeRefusal({ isSession: true, current: { mode: 'dry_run', active: true }, next: { mode: 'live' } }), null)
 })
+
+test('conversation exception requires named DMs and leaves the ordinary cap in force elsewhere', () => {
+  const special = { id: 'special', match: { chats: [PN] }, max_replies_per_conversation: 3,
+    response: { type: 'text', text: 'Thank you' } }
+  const ruleSet = valid({
+    options: { conversation: { max_replies: 1, backoff_base_minutes: 0 } },
+    rules: [special, ...template().rules],
+  })
+  assert.equal(run(ruleSet, 'price', { conversationReplies: 1 }).action, 'reply')
+  assert.equal(run(ruleSet, 'price', { conversationReplies: 3 }).reason, 'conversation_cap')
+  assert.equal(run(ruleSet, 'price', { conversationReplies: 1 }, { message: { chatAliases: [OTHER] } }).reason, 'conversation_cap')
+  for (const match of [{ types: ['text'] }, { chats: [GROUP] }]) {
+    assert.match(errorsOf({ rules: [{ ...special, match }] }), /max_replies_per_conversation/)
+  }
+  assert.match(errorsOf({ rules: [{ ...special, max_replies_per_conversation: 101 }] }), /max_replies_per_conversation/)
+})

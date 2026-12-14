@@ -18,7 +18,7 @@ const OTHER = '15555550102@s.whatsapp.net'
 const START = Date.UTC(2026, 0, 1, 12)
 
 beforeEach(() => {
-  for (const table of ['messages', 'lid_map', 'whitelist', 'autoreply_settings', 'autoreply_rulesets',
+  for (const table of ['autoreply_pending', 'messages', 'lid_map', 'whitelist', 'autoreply_settings', 'autoreply_rulesets',
     'autoreply_decisions', 'autoreply_contacts', 'autoreply_processed']) db.prepare('DELETE FROM ' + table).run()
   db.prepare('INSERT INTO lid_map (lid, pn) VALUES (?, ?)').run(ALIAS, CHAT)
   for (const jid of [CHAT, OTHER]) db.prepare('INSERT INTO whitelist (id, jid) VALUES (?, ?)').run(jid, jid)
@@ -50,15 +50,16 @@ function fixture(t, { history = 3, options = {}, response, mode = 'live', before
       return raw(messageId, jid, text, true)
     },
   }
-  const engine = createAutoReplyEngine({ liveSocket: () => socket })
+  let engine = createAutoReplyEngine({ liveSocket: () => socket })
   t.mock.method(globalThis, 'fetch', async (_url, request) => {
     calls.push(JSON.parse(request.body).messages)
     await beforeAnswer(calls.length)
     return Response.json({ choices: [{ message: { content: answer(calls.length) } }] })
   })
-  function ingest(id, jid, text, fromMe = false) {
+  function ingest(id, jid, text, fromMe = false, type = 'notify', age = 0) {
     const input = raw(id, jid, text, fromMe)
-    return engine.onMessageIngested(input, recordSentMessage(input), 'notify')
+    input.messageTimestamp -= age
+    return engine.onMessageIngested(input, recordSentMessage(input), type)
   }
   async function advance(ms) {
     t.mock.timers.tick(ms)
@@ -67,7 +68,14 @@ function fixture(t, { history = 3, options = {}, response, mode = 'live', before
   function decisions(id) {
     return store.listDecisions({}).filter(d => d.message_id === id)
   }
-  return { calls, sends, ingest, advance, decisions, row, template, disconnect() { socket = null } }
+  return {
+    calls, sends, ingest, advance, decisions, row, template, socket,
+    async restart() {
+      engine = createAutoReplyEngine({ liveSocket: () => socket })
+      await engine.restoreBudgets()
+    },
+    disconnect() { socket = null },
+  }
 }
 
 test('answers a follow-up on its deadline across DM aliases and leaves other chats free', async t => {
@@ -403,4 +411,161 @@ test('an older bot answer may be used again after a different answer or after th
   await f.ingest('four', CHAT, 'Which side on the new sheet?')
   assert.deepEqual(f.sends.map(s => s.text), answers)
   assert.equal(f.calls.length, 4)
+})
+
+const HOUR = 3_600_000
+
+test('one catch-up at each contact’s exact reset, with only eligible claimed turns in order', async t => {
+  const f = fixture(t, { options: { max_replies_per_contact_per_hour: 1 } })
+  await f.ingest('one', CHAT, 'First question')
+  await f.advance(5000)
+  await f.ingest('two', ALIAS, 'Second question')
+  await f.ingest('two', CHAT, 'Second question')
+  await f.ingest('other', OTHER, 'Other chat')
+  await f.advance(40000)
+  recordSentMessage(raw('private', CHAT, 'Unrelated history'))
+  await f.ingest('three', CHAT, 'Third question')
+  await f.ingest('four', OTHER, 'Other follow-up')
+  assert.equal(store.pendingBudgets().length, 2)
+  assert.doesNotMatch(JSON.stringify(store.pendingBudgets()), /question/)
+  await f.advance(HOUR - 45001)
+  assert.equal(f.calls.length, 2)
+  await f.advance(1)
+  assert.deepEqual(f.sends.map(s => s.jid), [CHAT, OTHER, CHAT])
+  const prompt = JSON.parse(f.calls[2][1].content)
+  assert.deepEqual(prompt.recent_chat_oldest_first, [{ speaker: 'Them', text: 'Second question' }])
+  assert.equal(prompt.new_message_to_answer.text, 'Third question')
+  await f.advance(5000)
+  assert.equal(f.sends.at(-1).jid, OTHER)
+  await f.ingest('three', CHAT, 'Third question')
+  await f.advance(HOUR)
+  assert.equal(f.sends.length, 4)
+  assert.equal(store.pendingBudgets().length, 0)
+})
+
+test('waits for both quotas, restores from IDs, and never retries an ambiguous send', async t => {
+  const f = fixture(t, { options: { max_replies_per_contact_per_day: 1, max_replies_per_contact_per_hour: 1 } })
+  await f.ingest('start', CHAT, 'Initial')
+  await f.advance(40000)
+  await f.ingest('later', ALIAS, 'Next step')
+  await f.advance(HOUR)
+  assert.equal(f.calls.length, 1)
+  const send = t.mock.method(f.socket, 'sendMessage', async () => { throw new Error('uncertain') })
+  t.mock.timers.reset()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START + 24 * HOUR + 1000 })
+  await f.restart()
+  await f.advance(0)
+  assert.equal(send.mock.callCount(), 1)
+  assert.equal(f.decisions('later')[0].action, 'failed')
+  await f.restart()
+  await f.advance(24 * HOUR)
+  assert.equal(send.mock.callCount(), 1)
+})
+
+for (const [label, cancel] of [
+  ['owner on alias', f => f.ingest('owner', ALIAS, 'I can help', true)],
+  ['stop', f => f.ingest('stop', ALIAS, 'Stop replying.')],
+  ['expired mute', () => store.saveContact(ALIAS, { muted_until: Date.now() + 1000 }, Date.now())],
+  ['disable and re-enable', () => { store.setEnabled(false); store.setEnabled(true) }],
+  ['removed scope', () => db.prepare('DELETE FROM whitelist WHERE jid = ?').run(CHAT)],
+  ['superseding answer', () => store.saveContact(CHAT, { last_sent_at: Date.now() }, Date.now())],
+  ['lost source', () => db.prepare('DELETE FROM messages WHERE id = ?').run('later')],
+  ['global limit', () => {
+    store.saveLimitOverrides({ maxPerHour: 1 })
+    store.logDecision({ at: Date.now(), chat_jid: OTHER, action: 'sent' })
+  }],
+]) {
+  test('cancels budget catch-up on ' + label, async t => {
+    const f = fixture(t, { options: { max_replies_per_contact_per_hour: 1 } })
+    await f.ingest('start', CHAT, 'First step')
+    await f.advance(40000)
+    await f.ingest('later', CHAT, 'Next step')
+    assert.equal(store.pendingBudgets().length, 1)
+    await cancel(f)
+    await f.advance(HOUR - 40000)
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.sends.length, 1)
+    assert.equal(store.pendingBudgets().length, 0)
+  })
+}
+
+test('an owner takeover during catch-up generation prevents delivery', async t => {
+  const f = fixture(t, { options: { max_replies_per_contact_per_hour: 1 }, beforeAnswer: n => {
+    if (n === 2) void f.ingest('owner', ALIAS, 'Taking over', true)
+  } })
+  await f.ingest('start', CHAT, 'First')
+  await f.ingest('later', CHAT, 'Next')
+  await f.advance(HOUR)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.sends.length, 1)
+})
+
+test('an expired flood mute still cancels queued work and duplicate intake cannot restore it', async t => {
+  const f = fixture(t, { options: { max_replies_per_contact_per_hour: 1, flood: { max_messages: 2, mute_minutes: 1 } } })
+  await f.ingest('start', CHAT, 'First')
+  await f.ingest('later', CHAT, 'Next')
+  await f.ingest('flood', ALIAS, 'One more')
+  assert.equal(f.decisions('flood')[0].reason, 'flood')
+  await f.advance(HOUR)
+  await f.ingest('later', CHAT, 'Next')
+  assert.equal(f.sends.length, 1)
+  assert.equal(f.calls.length, 1)
+})
+
+test('uses the Nth newest counted send when the cap drops and honors zero history', async t => {
+  const f = fixture(t, { history: 0 })
+  await f.ingest('first', CHAT, 'First')
+  await f.advance(60000)
+  await f.ingest('second', ALIAS, 'Second')
+  await f.advance(60000)
+  await f.ingest('third', CHAT, 'Third')
+  store.saveLimitOverrides({ maxPerChatPerHour: 2 })
+  await f.ingest('fourth', ALIAS, 'Fourth')
+  await f.ingest('last', CHAT, 'Fifth')
+  await f.advance(HOUR - 60001)
+  assert.equal(f.calls.length, 3)
+  await f.advance(1)
+  assert.equal(f.sends.length, 4)
+  assert.deepEqual(JSON.parse(f.calls.at(-1)[1].content), {
+    recent_chat_oldest_first: [], new_message_to_answer: { speaker: 'Them', text: 'Fifth' },
+  })
+})
+
+test('drops an overdue batch outside the five-minute recovery window', async t => {
+  const f = fixture(t, { options: { max_replies_per_contact_per_hour: 1 } })
+  await f.ingest('start', CHAT, 'First')
+  await f.ingest('later', CHAT, 'Next')
+  await f.advance(HOUR + 300001)
+  assert.equal(f.calls.length, 1)
+  assert.equal(store.pendingBudgets().length, 0)
+})
+
+test('a changed active template cannot revive the previous budget on restart', async t => {
+  const f = fixture(t, { options: { max_replies_per_contact_per_hour: 1 } })
+  await f.ingest('start', CHAT, 'First')
+  await f.ingest('later', CHAT, 'Next')
+  store.updateRuleSet(f.row.id, JSON.stringify(f.template), f.template)
+  store.setRuleSetState(f.row.id, { mode: 'live' })
+  await f.restart()
+  await f.advance(HOUR)
+  assert.equal(f.calls.length, 1)
+  assert.equal(store.pendingBudgets().length, 0)
+})
+
+test('history and stale redeliveries cannot seed a batch, and the output guard still runs at reset', async t => {
+  const f = fixture(t, {
+    options: { max_replies_per_contact_per_hour: 1 },
+    answer: n => n === 1 ? 'Fold the paper.' : 'Visit https://example.invalid',
+  })
+  await f.ingest('start', CHAT, 'First')
+  await f.advance(120000)
+  await f.ingest('archived', CHAT, 'History', false, 'append')
+  await f.ingest('stale', CHAT, 'Old question', false, 'notify', 90)
+  assert.equal(store.pendingBudgets().length, 0)
+  await f.ingest('live', CHAT, 'New question')
+  await f.advance(HOUR - 120000)
+  assert.equal(f.calls.length, 2)
+  assert.doesNotMatch(JSON.stringify(f.calls[1]), /Old question|History/)
+  assert.equal(f.sends.length, 1)
+  assert.match(f.decisions('live')[0].reason, /llm_blocked/)
 })

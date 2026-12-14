@@ -24,6 +24,7 @@ function testStats(turns, since, at, text, arrived, floodSeconds) {
   const hash = textHash(text)
   const floodStart = at - floodSeconds * 1000
   return {
+    replyTimes: sent.map(turn => turn.at).reverse(),
     lastReplyAt: sent.at(-1)?.at,
     ruleLastReplyAt,
     rulesReplied: Object.keys(ruleLastReplyAt),
@@ -101,11 +102,13 @@ export default async function conversationRoutes(app) {
       return decide({ ruleSet, message, nowMs, limits, stats: { ...stats, loopStreak: loop.streak, contactMute: prior?.mute } })
     }
     let result = scope ? { action: 'skip', reason: scope } : evaluate(at)
-    if (result.retryAt) {
-      if (result.retryAt > arrived + limits.maxAgeSeconds * 1000) {
+    const budgetAt = result.budgetAt
+    const delayUntil = budgetAt || result.retryAt
+    if (delayUntil) {
+      if (!budgetAt && delayUntil > arrived + limits.maxAgeSeconds * 1000) {
         result = { action: 'skip', reason: 'too_old', rule: result.rule }
       } else {
-        at = result.retryAt
+        at = delayUntil
         const queuedRule = result.rule
         result = evaluate(at)
         if (result.action === 'reply' && (!result.generate || result.rule.id !== queuedRule.id)) {
@@ -115,7 +118,7 @@ export default async function conversationRoutes(app) {
     }
     let generated = false
     if (result.generate) {
-      const history = turns.flatMap(turn => {
+      const history = budgetAt ? [] : turns.flatMap(turn => {
         const incoming = { role: 'them', type: 'text', text: turn.text }
         return turn.reply ? [incoming, { role: 'bot', type: 'text', text: turn.reply }] : [incoming]
       })

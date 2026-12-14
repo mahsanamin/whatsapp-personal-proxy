@@ -229,6 +229,7 @@ export function loadContact(keys) {
 
 /** Write fields onto the canonical key. Fields left out keep their value. */
 export function saveContact(key, fields, nowMs) {
+  if (fields.muted_until || fields.last_manual_at || fields.last_sent_at) cancelBudget(expandJids(key))
   const columns = Object.keys(fields).filter(f => CONTACT_FIELDS.includes(f))
   db.prepare(`
     INSERT INTO autoreply_contacts (contact_key, updated_at${columns.map(c => `, ${c}`).join('')})
@@ -427,6 +428,11 @@ export function loadReplyStats({ aliases, rulesetId, action, nowMs, conversation
     FROM autoreply_decisions WHERE action = ? AND ${inChat}
   `).get(hourAgo, dayAgo, since, HANDOFF_RULE_ID, since, HANDOFF_RULE_ID, since, action, ...aliases)
 
+  const replyTimes = chat.last_day ? db.prepare(`
+    SELECT at FROM autoreply_decisions WHERE action = ? AND ${inChat} AND at > ?
+    ORDER BY at DESC LIMIT 1000
+  `).all(action, ...aliases, dayAgo).map(row => row.at) : []
+
   const global = db.prepare('SELECT COUNT(*) AS c FROM autoreply_decisions WHERE action = ? AND at > ?').get(action, hourAgo)
 
   const ruleLastReplyAt = {}
@@ -447,6 +453,7 @@ export function loadReplyStats({ aliases, rulesetId, action, nowMs, conversation
     : []
 
   return {
+    replyTimes,
     lastReplyAt: chat?.last ?? null,
     contactRepliesLastHour: chat?.last_hour ?? 0,
     contactRepliesLastDay: chat?.last_day ?? 0,
@@ -546,4 +553,38 @@ export function prune(nowMs) {
   db.prepare('DELETE FROM autoreply_decisions WHERE at < ?').run(nowMs - KEEP_DECISIONS_MS)
   db.prepare('DELETE FROM autoreply_contacts WHERE updated_at < ? AND (muted_until IS NULL OR muted_until < ?)').run(nowMs - KEEP_DECISIONS_MS, nowMs)
   pruneDecryptFailures(nowMs)
+}
+
+export function budgetFor(aliases) {
+  return aliases.some(jid => db.prepare('SELECT 1 FROM autoreply_pending WHERE contact = ?').get(jid))
+}
+
+export function cancelBudget(aliases) {
+  if (aliases.length) db.prepare(`DELETE FROM autoreply_pending WHERE contact IN (${placeholders(aliases)})`).run(...aliases)
+}
+
+export function pendingBudgets() {
+  return db.prepare('SELECT * FROM autoreply_pending').all()
+}
+
+export function hasBudget(token) {
+  return Boolean(db.prepare('SELECT 1 FROM autoreply_pending WHERE token = ?').get(token))
+}
+
+export function takeBudget(token) {
+  return db.prepare('DELETE FROM autoreply_pending WHERE token = ?').run(token).changes === 1
+}
+
+export function saveBudget(contact, token, due, batch) {
+  db.prepare(`
+    INSERT INTO autoreply_pending VALUES (?, ?, ?, ?)
+    ON CONFLICT(contact) DO UPDATE SET token = excluded.token, due = excluded.due, batch = excluded.batch
+  `).run(contact, token, due, JSON.stringify(batch))
+}
+
+export function claimedText(id) {
+  return db.prepare(`
+    SELECT jid, from_jid, body FROM messages JOIN autoreply_processed ON message_id = messages.id
+    WHERE messages.id = ? AND is_from_me = 0 AND type = 'text'
+  `).get(id)
 }

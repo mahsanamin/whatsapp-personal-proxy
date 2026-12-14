@@ -20,7 +20,7 @@ import { disconnectAction, retryDelay } from '../util/reconnectPolicy.js'
 import { createConnectionSupervisor } from '../util/connectionSupervisor.js'
 import { describeContacts } from '../util/vcard.js'
 import { forgetProfilePicture } from './pictures.js'
-import { onMessageIngested, noteDecryptFailure } from './autoreply.js'
+import { onMessageIngested, noteDecryptFailure, restoreBudgets } from './autoreply.js'
 
 const MAX_RETRIES = 10
 // A linked account that has not reached 'open' by now is stuck, not slow.
@@ -202,6 +202,8 @@ export async function createWAClient(sessionPath, eventBus) {
           logger.info({ repaired }, 'backfilled LID/phone-number mappings')
         }
       } catch (_) {}
+
+      restoreBudgets()
 
       // Sync all groups into channel_meta on connect
       try {

@@ -23,7 +23,7 @@ typed in this test and the replies it produced, even for saved contacts.
 Each turn shows the effective rule and its reply or skip reason. Model rules call the
 configured gateway and use the same output checks and fallback as live replies.
 Cooldowns, quotas and mutes start empty and accumulate within this test. When only
-the minimum gap delays a model reply, the test advances its clock and displays the
+the minimum gap or a rolling contact quota delays a model reply, the test advances its clock and displays the
 delay. Turns run one at a time. **Reset** starts a fresh transcript and budget.
 Changing sender or rule set also starts over. Each test lasts up to 40 turns.
 An idle continuation expires after 30 minutes and can expire sooner under load.
@@ -259,11 +259,26 @@ chats can receive replies during that wait. Several eligible messages in one DM 
 one pending reply to the newest turn. Earlier turns appear within the configured
 history limit. The decision log marks superseded turns as `coalesced`.
 
-WPP keeps pending turns in memory for up to 128 chats. Additional chats at capacity
-get `pending_limit`. Restarting discards pending turns, and claimed messages stay
-deduplicated. WPP checks freshness, rule eligibility and limits before generation and
-again before sending. Stopping auto-reply, changing the active rule set, losing the
-connection or replying by hand cancels the outstanding live reply.
+A fresh live DM text that hits the contact's hourly or daily budget can wait for a
+model reply. WPP calculates when enough counted replies will leave both rolling
+windows, including replies under other rules and linked addresses. It schedules one
+check then, even if no new message arrives. The global hourly cap still applies.
+Fixed responses, handoffs, groups and dry runs do not get budget catch-up.
+
+The newest eligible text and up to `context_messages` preceding eligible texts for
+the same rule and contact go to the model in order for one answer. Zero context means
+only the newest text. A different eligible rule replaces the batch. Manual replies
+under either address, another answer, a stop request, a mute, disabling auto-reply
+or changing the active rule set cancel pending work.
+
+Up to 128 chats can wait at once. Additional chats get `pending_limit`. Minimum-gap
+timers live in memory. For budget waits, SQLite stores message references, hashes
+and scheduling metadata. On reconnect WPP restores only previously claimed work
+for the same account. It allows five minutes after reset, then discards the batch.
+The normal freshness checks still apply to every incoming message. WPP never scans
+history for missed questions. It rechecks scope, rules, limits and owner activity
+before generation and delivery, and consumes the batch before sending so an
+uncertain send cannot be retried.
 
 A model reply passes the same gates and limits as any other reply and counts as one
 send, logged when the send completes. If you write
@@ -356,6 +371,7 @@ a single rule, which then overrides the set value.
 | `max_replies_per_contact_per_hour` (per rule) | server cap | Replies one contact can get in an hour. Never more than the server's cap |
 | `max_replies_per_contact_per_day` (per rule) | server cap | Replies one contact can get in a day. Never more than the server's cap |
 | `conversation.gap_minutes` | `30` | A silence longer than this starts a new conversation |
+| `max_replies_per_conversation` (per rule) | set value | Override the conversation maximum (1 to 100) only for direct contacts listed in this rule's `match.chats` |
 | `conversation.max_replies` | `5` | Replies allowed in one conversation |
 | `conversation.backoff_base_minutes` | `1` | Wait before the 2nd reply; it doubles for each one after (1, 2, 4, 8 minutes) |
 | `conversation.handoff_text` | none | Sent once when the cap is reached, then the bot is silent until the conversation ends or you reply |
